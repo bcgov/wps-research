@@ -1085,6 +1085,20 @@ def main():
     except Exception as _exc:
         _log(f'[startup] L2 key migration skipped: {_exc}')
 
+    # Sentinel-2 mirror index: per-day scene records under
+    # <out_root>/.s2_mirror (the older single-file cloud cache is
+    # imported once, read-only). Before the product refresh, which uses
+    # it for fires with auto-refresh L2 on. Band bundles a previous run
+    # left on the ramdisk are removed: nothing references them now.
+    try:
+        from . import s2_mirror as _s2m
+        from . import s2_fetch as _s2f
+        _s2m.init(app_state.shared_root, log=_log)
+        _s2f.cleanup_stale()
+        _s2m.start_auto_update()
+    except Exception as _exc:
+        _log(f'[startup] Sentinel-2 mirror index unavailable: {_exc}')
+
     # Build today's composites for the fires that already exist.
     #
     # The province-wide MRAP mosaic turns over nightly, so after a
@@ -1132,6 +1146,13 @@ def main():
         warm_outstanding_previews_all(delay_s=45.0)
     except Exception as _exc:
         _log(f'[startup] product refresh not started: {_exc}')
+
+    # Periodic L2 refresh for fires with auto-refresh L2 on.
+    try:
+        from .prepare import start_l2_auto_refresh
+        start_l2_auto_refresh()
+    except Exception as _exc:
+        _log(f'[startup] L2 auto-refresh not started: {_exc}')
 
     # Download the latest BCWS current-fire points + polygons once at
     # startup, so the overlay is already populated when /new_fire is

@@ -34,6 +34,7 @@ assuming either form.
 """
 
 import glob
+import heapq
 import json
 import os
 import re
@@ -72,6 +73,12 @@ _ZIP_RE = re.compile(
 # its AOI footprint carries real data. Trades a little completeness for
 # a lot of extraction time -- each additional zip is a full ~1 GB read.
 FILL_TARGET = 0.95
+
+# Mirror backfill only: give up on a tile after this many scenes in a
+# row added no pixels (the rest of its footprint is never imaged), or
+# after this many mirror fetches in a row failed.
+MIRROR_ZERO_GAIN_STOP = 8
+MIRROR_FETCH_FAIL_STOP = 3
 
 
 class L2RecentError(RuntimeError):
@@ -162,6 +169,27 @@ def tiles_intersecting_bbox(bbox_native, crs_wkt: str,
     finally:
         ds = None
     return sorted(set(out))
+
+
+def all_bc_tiles(tiles_shp: str = TILES_SHP) -> list:
+    """Every tile ID in the BC tile shapefile ('10UFB' form)."""
+    if not os.path.isfile(tiles_shp):
+        return []
+    ds = ogr.Open(tiles_shp)
+    if ds is None:
+        return []
+    try:
+        out = set()
+        for feat in ds.GetLayer():
+            name = feat.GetField('Name') if \
+                feat.GetFieldIndex('Name') >= 0 else None
+            if not name and feat.GetFieldIndex('Row_Labels') >= 0:
+                name = feat.GetField('Row_Labels')
+            if name:
+                out.add(normalize_tile_id(name))
+        return sorted(out)
+    finally:
+        ds = None
 
 
 # ----------------------------------------------------------------------
@@ -307,7 +335,63 @@ def extract_bands_to_mem(zip_path: str):
     bilinearly. Band order is fixed at B12, B11, B9, B8 to match the
     MRAP products, so the stack's band layout is identical either way.
     """
-    d = _open_safe_in_zip(zip_path)
+    return _bands_from_safe(_open_safe_in_zip(zip_path),
+                            os.path.basename(zip_path))
+
+
+def extract_bands_from_safe_dir(mtd_path: str):
+    """The same extraction from a partial SAFE on disk (see s2_fetch).
+
+    Only the four bands and the metadata were fetched; the SENTINEL2
+    driver skips the band files that are absent (with a warning each,
+    silenced here), so the bands read are the same files, through the
+    same driver, as from a local zip.
+    """
+    gdal.PushErrorHandler('CPLQuietErrorHandler')
+    try:
+        d = gdal.Open(mtd_path)
+        if d is None:
+            raise L2RecentError(f'GDAL could not open {mtd_path}')
+        return _bands_from_safe(
+            d, os.path.basename(os.path.dirname(mtd_path)))
+    finally:
+        gdal.PopErrorHandler()
+
+
+def _cloud_from_xml_bytes(data: bytes):
+    try:
+        from .s2_mirror import parse_cloud_xml
+        return round(float(parse_cloud_xml(
+            data.decode('utf-8', 'replace'))), 2)
+    except Exception:
+        return None
+
+
+def scene_cloud_from_zip(zip_path: str):
+    """CLOUDY_PIXEL_PERCENTAGE of a local L2A zip, or None."""
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            names = [n for n in zf.namelist()
+                     if n.endswith('MTD_MSIL2A.xml')]
+            if not names:
+                return None
+            names.sort(key=len)
+            return _cloud_from_xml_bytes(zf.read(names[0]))
+    except (OSError, zipfile.BadZipFile, KeyError):
+        return None
+
+
+def scene_cloud_from_mtd(mtd_path: str):
+    """CLOUDY_PIXEL_PERCENTAGE from an MTD_MSIL2A.xml on disk, or None."""
+    try:
+        with open(mtd_path, 'rb') as f:
+            return _cloud_from_xml_bytes(f.read())
+    except OSError:
+        return None
+
+
+def _bands_from_safe(d, label: str):
+    """B12/B11/B9/B8 of an opened SAFE product as one 20 m MEM dataset."""
     try:
         found = {}
         for sub_path, _ in d.GetSubDatasets():
@@ -324,7 +408,7 @@ def extract_bands_to_mem(zip_path: str):
         missing = [b for b in BANDS if b not in found]
         if missing:
             raise L2RecentError(
-                f'{os.path.basename(zip_path)}: missing band(s) '
+                f'{label}: missing band(s) '
                 f'{missing}')
 
         tgt_sub, tgt_i = found['B12']
@@ -521,7 +605,8 @@ def _polygonize_date_mask(mask, date_str: str, simplify_px: float = 1.5):
 def write_date_polygons(out_json: str, date_map, date_list,
                         xsize: int, ysize: int,
                         date_sats=None, tile_dates=None,
-                        acq_times=None) -> dict:
+                        acq_times=None, scenes=None,
+                        cloud=None) -> dict:
     """Build and persist the per-date coverage polygons."""
     date_sats = date_sats or {}
     acq_times = list(acq_times or [])
@@ -562,6 +647,13 @@ def write_date_polygons(out_json: str, date_map, date_list,
                # the source file name. Used to date the delivered
                # products, so it must be the datetime, not just the day.
                'acq_newest_utc': (max(acq_times) if acq_times else '')}
+    # Every scene that contributed pixels, with its cloud percentage, and
+    # the product's own cloud figure: the pixel-weighted mean over those
+    # scenes. Stored here so it travels with the stack.
+    if scenes is not None:
+        payload['scenes'] = list(scenes)
+    if cloud is not None:
+        payload['cloud'] = dict(cloud)
     try:
         tmp = f'{out_json}.tmp{os.getpid()}'
         with open(tmp, 'w', encoding='utf-8') as f:
@@ -580,7 +672,8 @@ def build_l2_recent_post(bbox_native, ref_raster: str, out_bin: str,
                          log_cb=None,
                          fill_target: float = FILL_TARGET,
                          start_date: str = '',
-                         aoi_grid: dict = None) -> dict:
+                         aoi_grid: dict = None,
+                         allow_mirror: bool = False) -> dict:
     """Build the 4-band most-recent-L2 composite over the AOI.
 
     Output is on the SAME grid the AOI stack uses (from *ref_raster*),
@@ -601,6 +694,15 @@ def build_l2_recent_post(bbox_native, ref_raster: str, out_bin: str,
     footprint, not against the whole AOI: a tile covering a sliver of
     the AOI could never reach a whole-AOI threshold, and would then
     read every zip it has for nothing.
+
+    Mirror backfill
+    ---------------
+    With *allow_mirror*, each tile's candidates are its local zips and
+    the L2A scenes on the AWS mirror, merged newest first (a scene held
+    locally is never fetched). Only the four bands and the metadata of a
+    mirror scene are downloaded, to the ramdisk, and deleted once read.
+    A tile stops after MIRROR_ZERO_GAIN_STOP scenes in a row add nothing
+    or MIRROR_FETCH_FAIL_STOP fetches in a row fail.
     """
     def _p(detail, frac):
         if progress_cb:
@@ -685,18 +787,36 @@ def build_l2_recent_post(bbox_native, ref_raster: str, out_bin: str,
     if sd:
         _log(f'start date {sd}: ignoring acquisitions after this date')
 
+    use_mirror = bool(allow_mirror)
+    if use_mirror:
+        try:
+            from .s2_mirror import index_root
+            if not index_root():
+                _log('mirror backfill unavailable (no mirror index); '
+                     'local zips only')
+                use_mirror = False
+        except Exception as exc:
+            _log(f'mirror backfill unavailable ({exc}); local zips only')
+            use_mirror = False
+
     per_tile = []
     for t in tiles:
         z = zips_for_tile(t, mrap_dir=mrap_dir)
         if sd:
             z = [r for r in z if r[1] <= sd]
         if z:
-            per_tile.append((t, z))
             _log(f'  {z[0][2]}: {len(z)} zip(s) available, '
                  f'newest {os.path.basename(z[0][3])}')
         else:
             _log(f'  {t}: no zips found in '
                  f'{os.path.join(mrap_dir, tile_dir_name(t))}')
+        if use_mirror:
+            per_tile.append((t, _CandidateStream(t, z, sd)))
+        elif z:
+            per_tile.append((t, z))
+    if use_mirror:
+        _log('mirror backfill on: scenes not held locally are fetched '
+             'from the AWS mirror (bands and metadata only)')
     if not per_tile:
         raise L2RecentError(
             f'no L2A zips found for tile(s) {", ".join(tiles)}')
@@ -720,6 +840,29 @@ def build_l2_recent_post(bbox_native, ref_raster: str, out_bin: str,
     date_sats = {}
     acq_datetimes = set()
     date_lock = threading.Lock()
+    # Per-pixel scene attribution, and the scenes it indexes.
+    scene_map = np.full((ysize, xsize), -1, dtype=np.int16)
+    scene_list = []
+    scene_idx = {}
+    # Scenes that could not be read, and how the start date fared.
+    failed_scenes = []
+    sd_stats = {'attempted': 0, 'failed': 0, 'used': 0}
+
+    def _scene_index(sid: str, tile_tok: str, acq: str, cloud,
+                     source: str) -> int:
+        with date_lock:
+            i = scene_idx.get(sid)
+            if i is None:
+                i = scene_idx[sid] = len(scene_list)
+                scene_list.append({'scene': sid, 'tile': tile_tok,
+                                   'date': acq, 'cloud': cloud,
+                                   'source': source})
+            return i
+
+    def _sd_note(field: str, acq: str) -> None:
+        if sd and acq == sd:
+            with date_lock:
+                sd_stats[field] += 1
 
     def _date_index(acq: str, sat: str = '',
                     dt: str = '') -> int:
@@ -759,17 +902,24 @@ def build_l2_recent_post(bbox_native, ref_raster: str, out_bin: str,
         AOI would otherwise race on the same pixels.
         """
         t_start = time.time()
-        token = zlist[0][2]
+        streamed = isinstance(zlist, _CandidateStream)
+        if streamed:
+            token = (zlist.local[0][2] if zlist.local
+                     else 'T' + normalize_tile_id(tile))
+        else:
+            token = zlist[0][2]
         tile_mask = _tile_footprint_mask(
             tile, win_gt, xsize, ysize, proj, tiles_shp)
         tile_px = int(tile_mask.sum())
         if tile_px == 0:
             return (tile, token, None, None, [], 0.0,
                     [f'  {token}: footprint does not overlap the AOI '
-                     f'window; skipping'])
+                     f'window; skipping'], None, None)
 
         lines = [f'  {token}: AOI footprint {tile_px:,} px; '
                  f'target {fill_target:.0%} filled']
+        if streamed:
+            zlist.log = lambda m: lines.append(f'    {m}')
         local = np.full((len(BANDS), ysize, xsize), np.nan,
                         dtype=np.float32)
         local_filled = np.zeros((ysize, xsize), dtype=bool)
@@ -780,21 +930,75 @@ def build_l2_recent_post(bbox_native, ref_raster: str, out_bin: str,
         # merge; attributing dates from the zip loop alone would claim
         # pixels that never made it into the final mosaic.
         local_date = np.full((ysize, xsize), -1, dtype=np.int16)
+        local_scene = np.full((ysize, xsize), -1, dtype=np.int16)
+        total = None if streamed else len(zlist)
+        zero_run = 0
+        fetch_fail = 0
 
         for zi, (_key, acq, _tok, zpath) in enumerate(zlist, 1):
             got = int((local_filled & tile_mask).sum())
             frac = got / tile_px
             if frac >= fill_target:
                 break
+            if streamed and zero_run >= MIRROR_ZERO_GAIN_STOP:
+                lines.append(f'    stopping at {frac:.1%}: {zero_run} '
+                             f'scene(s) in a row added no pixels')
+                break
+            zname = os.path.basename(str(zpath))
+            sid = zname[:-4] if zname.lower().endswith('.zip') else zname
+            remote = str(zpath).startswith('mirror:')
+            pos = f'{zi}/{total}' if total is not None else f'{zi}'
             lines.append(
-                f'    [{zi}/{len(zlist)}] {os.path.basename(zpath)} '
-                f'(acq {acq}) -- footprint {frac:.1%} filled, '
-                f'extracting ...')
-            try:
-                src = extract_bands_to_mem(zpath)
-            except L2RecentError as exc:
-                lines.append(f'      skipped: {exc}')
-                continue
+                f'    [{pos}] {zname} (acq {acq}'
+                f'{", mirror" if remote else ""}) -- footprint '
+                f'{frac:.1%} filled, '
+                f'{"fetching" if remote else "extracting"} ...')
+            _sd_note('attempted', acq)
+            if remote:
+                from . import s2_fetch
+                try:
+                    mtd = s2_fetch.acquire(
+                        sid, str(zpath)[len('mirror:'):],
+                        log=lambda m: lines.append(f'      {m}'))
+                except Exception as exc:
+                    fetch_fail += 1
+                    _sd_note('failed', acq)
+                    with date_lock:
+                        failed_scenes.append(sid)
+                    lines.append(f'      fetch failed: {exc}')
+                    if fetch_fail >= MIRROR_FETCH_FAIL_STOP:
+                        lines.append(f'    stopping: {fetch_fail} mirror '
+                                     f'fetches in a row failed')
+                        break
+                    continue
+                fetch_fail = 0
+                try:
+                    cloud = scene_cloud_from_mtd(mtd)
+                    src = extract_bands_from_safe_dir(mtd)
+                except Exception as exc:
+                    _sd_note('failed', acq)
+                    with date_lock:
+                        failed_scenes.append(sid)
+                    lines.append(f'      skipped: {exc}')
+                    continue
+                finally:
+                    s2_fetch.release(sid)
+            else:
+                try:
+                    src = extract_bands_to_mem(zpath)
+                except L2RecentError as exc:
+                    if streamed:
+                        _sd_note('failed', acq)
+                    lines.append(f'      skipped: {exc}')
+                    continue
+                cloud = scene_cloud_from_zip(zpath)
+            if cloud is not None:
+                try:
+                    from .s2_mirror import record_scene_cloud
+                    record_scene_cloud(sid, cloud,
+                                       'mirror-zip' if remote else 'zip')
+                except Exception:
+                    pass
             try:
                 drv = gdal.GetDriverByName('MEM')
                 warped = drv.Create('', xsize, ysize, len(BANDS),
@@ -824,7 +1028,12 @@ def build_l2_recent_post(bbox_native, ref_raster: str, out_bin: str,
                     _dt = _parts[2] if len(_parts) > 2 else ''
                     local_date[gap] = _date_index(
                         acq, _sat if _sat.startswith('S2') else '', _dt)
+                    local_scene[gap] = _scene_index(
+                        sid, token, acq, cloud,
+                        'mirror' if remote else 'local')
                     local_used.append((token, acq))
+                    _sd_note('used', acq)
+                zero_run = 0 if n_new else zero_run + 1
                 after = int((local_filled & tile_mask).sum())
                 lines.append(f'      +{n_new:,} px; footprint now '
                              f'{after / tile_px:.1%} filled')
@@ -837,7 +1046,7 @@ def build_l2_recent_post(bbox_native, ref_raster: str, out_bin: str,
         lines.append(f'  {token}: done -- {final:.1%} of its AOI '
                      f'footprint filled in {secs:.0f}s')
         return (tile, token, local, local_filled, local_used, secs,
-                lines, local_date)
+                lines, local_date, local_scene)
 
     # Tiles are independent until the merge, and each is dominated by
     # decompressing ~1 GB zips, so running them concurrently is close
@@ -886,7 +1095,7 @@ def build_l2_recent_post(bbox_native, ref_raster: str, out_bin: str,
     # same inputs always give the same mosaic regardless of which
     # worker finished first.
     for (tile, token, local, local_filled, local_used, _secs, _lines,
-         local_date) in sorted(results, key=lambda r: r[0]):
+         local_date, local_scene) in sorted(results, key=lambda r: r[0]):
         if local is None:
             continue
         gap = (~filled) & local_filled
@@ -898,11 +1107,21 @@ def build_l2_recent_post(bbox_native, ref_raster: str, out_bin: str,
             acc.GetRasterBand(i + 1).WriteArray(dst)
         # Attribute only the pixels this tile actually contributed.
         date_map[gap] = local_date[gap]
+        scene_map[gap] = local_scene[gap]
         filled |= gap
         used.extend(local_used)
 
     if not used:
         raise L2RecentError('every intersecting tile failed to extract')
+
+    # A start date was asked for, its scenes could not be fetched, and
+    # none of them made it in: the product would be named for a day it
+    # does not contain.
+    if use_mirror and sd and sd_stats['failed'] and not sd_stats['used']:
+        raise L2RecentError(
+            f'the {sd} scene(s) could not be read '
+            f'({sd_stats["failed"]} of {sd_stats["attempted"]} failed); '
+            f'not building a {sd} composite from older imagery only')
 
     aoi_frac = float(filled.sum()) / max(1, total_px)
     _log(f'AOI coverage: {int(filled.sum()):,}/{total_px:,} px '
@@ -965,12 +1184,53 @@ def build_l2_recent_post(bbox_native, ref_raster: str, out_bin: str,
 
     newest = max(d for _, d in used)
 
+    # Pixels per scene, and the product's cloud cover: the pixel-weighted
+    # mean of its scenes' CLOUDY_PIXEL_PERCENTAGE.
+    scenes_out = []
+    num = den = 0.0
+    if scene_list:
+        _valid = scene_map[scene_map >= 0].astype(np.int64)
+        _counts = np.bincount(_valid, minlength=len(scene_list))
+        for i, s in enumerate(scene_list):
+            n = int(_counts[i])
+            if n <= 0:
+                continue
+            scenes_out.append(dict(s, pixels=n))
+            if isinstance(s.get('cloud'), (int, float)):
+                num += float(s['cloud']) * n
+                den += n
+    scenes_out.sort(key=lambda e: (e['date'], e['tile']), reverse=True)
+    cloud_summary = {
+        'pct': (round(num / den, 2) if den else None),
+        'pixels_weighted': int(den),
+        'pixels': int(sum(e['pixels'] for e in scenes_out)),
+        'basis': 'scenes'}
+    try:
+        from .s2_mirror import backfill_log
+        per = {}
+        for e in scenes_out:
+            per.setdefault(e['tile'], []).append(
+                f"{e['date']}({e['source']})")
+        _name = os.path.basename(out_bin)
+        if _name.endswith('.bin.post.bin'):
+            _name = _name[:-len('.post.bin')]
+        backfill_log(
+            f'L2 build {_name} start={sd or "newest"} '
+            f'mirror={"on" if use_mirror else "off"} | '
+            + ' | '.join(f'{t}: ' + ' '.join(v)
+                         for t, v in sorted(per.items()))
+            + (f' | failed: {" ".join(sorted(set(failed_scenes)))}'
+               if failed_scenes else ''))
+    except Exception:
+        pass
+
     _p('outlining per-date coverage', 0.95)
     dates_json = date_polygons_path(out_bin)
     poly_payload = write_date_polygons(
         dates_json, date_map, date_list, xsize, ysize,
         date_sats={k: sorted(v) for k, v in date_sats.items()},
-        acq_times=sorted(acq_datetimes), tile_dates=used)
+        acq_times=sorted(acq_datetimes), tile_dates=used,
+        scenes=scenes_out, cloud=cloud_summary)
     # Deliberately does NOT print the path: this sidecar is written
     # beside the temporary post buffer and relocated next to the stack
     # by the caller, so printing it here shows a filename that no
@@ -997,4 +1257,39 @@ def build_l2_recent_post(bbox_native, ref_raster: str, out_bin: str,
         'total_px': total_px,
         'geotransform': win_gt,
         'projection': proj,
+        'scenes': scenes_out,
+        'cloud': cloud_summary,
+        'mirror': use_mirror,
     }
+
+
+class _CandidateStream:
+    """One tile's local zips and mirror scenes, newest first.
+
+    Same tuples as zips_for_tile; a mirror scene's path is
+    'mirror:<key>'. The mirror is listed lazily, only as far back as the
+    compositor reads, and an acquisition already held locally (or met
+    earlier in the stream) is not offered from the mirror again.
+    """
+
+    def __init__(self, tile, local, start_date='', log=None):
+        self.tile = tile
+        self.local = list(local)
+        self.start_date = start_date or ''
+        self.log = log
+
+    def __iter__(self):
+        from .s2_mirror import mirror_candidates
+        held = {str(r[0]).split('_', 1)[0].upper() for r in self.local}
+        remote = mirror_candidates('T' + normalize_tile_id(self.tile),
+                                   start_day=self.start_date,
+                                   exclude=held, log=self.log)
+        seen = set(held)
+        for r in heapq.merge(self.local, remote, key=lambda r: r[0],
+                             reverse=True):
+            if str(r[3]).startswith('mirror:'):
+                sensing = str(r[0]).split('_', 1)[0].upper()
+                if sensing in seen:
+                    continue
+                seen.add(sensing)
+            yield r

@@ -250,6 +250,8 @@ class FireListRoutes:
             'fire_year': str(fire.fire_year),
             'fire_size_ha': str(fire.fire_size_ha),
             'fire_status': fire.status.value,
+            'auto_refresh_l2_json': json.dumps(
+                bool(getattr(fire, 'auto_refresh_l2', False))),
             # Split state, known at render time.
             #
             # It used to be applied only after /prepare returned, so a
@@ -351,6 +353,49 @@ class FireListRoutes:
             sys.stderr.write(f'[orphans] purge failed: {exc}\n')
             self._send_json({'error': str(exc)}, 500)
 
+    def handle_api_mirror_status(self):
+        """State of the Sentinel-2 mirror metadata index (for the list)."""
+        try:
+            from .. import s2_mirror
+            self._send_json(s2_mirror.status())
+        except Exception as exc:
+            sys.stderr.write(f'[mirror] status failed: {exc}\n')
+            self._send_json({'error': str(exc)}, 500)
+
+    def handle_api_mirror_metadata_query(self):
+        """Queue listing and cloud reads for every BC scene on the
+        mirror back to the floor date, at the lowest priority."""
+        try:
+            from .. import s2_mirror
+            if not s2_mirror.index_root():
+                self._send_json({'error': 'mirror index not '
+                                          'initialised'}, 503)
+                return
+            self._send_json(s2_mirror.start_crawl())
+        except Exception as exc:
+            sys.stderr.write(f'[mirror] metadata query failed: {exc}\n')
+            self._send_json({'error': str(exc)}, 500)
+
+    def handle_api_mirror_auto_update(self):
+        """Turn the persistent "auto-update metadata" setting on/off."""
+        body = self._read_body()
+        if body is None:
+            return
+        on = body.get('on') if isinstance(body, dict) else None
+        if not isinstance(on, bool):
+            self._send_json({'error': '"on" must be true or false'}, 400)
+            return
+        try:
+            from .. import s2_mirror
+            if not s2_mirror.index_root():
+                self._send_json({'error': 'mirror index not '
+                                          'initialised'}, 503)
+                return
+            self._send_json(s2_mirror.set_auto_update(on))
+        except Exception as exc:
+            sys.stderr.write(f'[mirror] auto-update failed: {exc}\n')
+            self._send_json({'error': str(exc)}, 500)
+
     def handle_api_fires(self):
         self._top_up_missing_sizes()
         _now = time.time()
@@ -372,6 +417,8 @@ class FireListRoutes:
                     'fire_year': f.fire_year,
                     'fire_size_ha': f.fire_size_ha,
                     'status': f.status.value,
+                    'auto_refresh_l2': bool(
+                        getattr(f, 'auto_refresh_l2', False)),
                     'previously_accepted': f.previously_accepted,
                     'previously_accepted_agreement_pct': (
                         f.previously_accepted_agreement_pct),
@@ -1193,6 +1240,10 @@ class FireListRoutes:
             )
             fire.bbox_native = tuple(float(v) for v in bbox_clipped)
             fire.created_at = time.time()
+            # New incidents keep their L2 product current (local zips
+            # and the AWS mirror). Incidents created before the setting
+            # existed load with it off.
+            fire.auto_refresh_l2 = True
             # Its BCWS perimeter area, now.
             #
             # The size refresh runs at start-up, so a fire created

@@ -1703,7 +1703,8 @@ def _ensure_aoi_stack_impl(identifier: str, bbox_native, progress_cb=None,
                      log_cb=None,
                      l2_start_date: str = '',
                      mrap_date: str = '',
-                     aoi_grid: dict = None) -> dict:
+                     aoi_grid: dict = None,
+                     l2_allow_mirror: bool = False) -> dict:
     """Return the AOI stack for *identifier*, building it if needed.
 
     This is the function that makes the ramdisk safe to lose. ``/ram``
@@ -1951,7 +1952,8 @@ def _ensure_aoi_stack_impl(identifier: str, bbox_native, progress_cb=None,
                         (lambda d, f: progress_cb(d, 0.6 * f))
                         if progress_cb else None),
                     log_cb=log_cb,
-                    start_date=l2_start_date or '')
+                    start_date=l2_start_date or '',
+                    allow_mirror=bool(l2_allow_mirror))
             except L2RecentError as exc:
                 raise AoiStackError(f'L2-recent composite failed: {exc}')
             override = l2_tmp

@@ -328,6 +328,11 @@ def _save_fire_state():
                     entry['accepted_dir'] = fire.accepted_dir
                 if getattr(fire, 'l2_start_date', ''):
                     entry['l2_start_date'] = fire.l2_start_date
+                # Always written, so a record saved from now on says
+                # on or off explicitly; a record without it predates the
+                # setting and loads as off.
+                entry['auto_refresh_l2'] = bool(
+                    getattr(fire, 'auto_refresh_l2', False))
                 if getattr(fire, 'user_product', ''):
                     entry['user_product'] = fire.user_product
                 if getattr(fire, 'band_override', None):
@@ -756,6 +761,10 @@ def _load_fire_state():
             fire.last_cancel_reason = str(entry['last_cancel_reason'])
         if entry.get('rebrush_dirty'):
             fire.rebrush_dirty = bool(entry['rebrush_dirty'])
+        # Restored for every fire, accepted ones included. Absent means
+        # the record predates the setting: it stays off (the default).
+        if 'auto_refresh_l2' in entry:
+            fire.auto_refresh_l2 = bool(entry.get('auto_refresh_l2'))
 
         saved_status = entry.get('status', 'pending')
 

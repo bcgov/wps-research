@@ -17,6 +17,42 @@
     <button id="btn-rename" class="btn btn-secondary"
             style="font-size:11px;padding:3px 10px"
             onclick="startRename()">Rename</button>
+    <label id="auto-refresh-l2-wrap"
+           title="Keep this incident's newest L2 recent product current
+                  from local zips and the AWS mirror (checked now and
+                  every few hours). Off: local zips only."
+           style="font-size:11px;display:inline-flex;align-items:center;
+                  gap:4px;cursor:pointer;margin-left:4px">
+      <input type="checkbox" id="auto-refresh-l2"
+             onchange="toggleAutoRefreshL2(this)">
+      Auto-refresh L2
+    </label>
+    <script>
+    (function () {
+        const el = document.getElementById('auto-refresh-l2');
+        if (el) el.checked = !!({{{ auto_refresh_l2_json }}});
+    })();
+    async function toggleAutoRefreshL2(el) {
+        const on = !!el.checked;
+        const name = {{{ fire_numbe_json }}};
+        try {
+            const r = await fetch(
+                `/api/fire/${encodeURIComponent(name)}/auto_refresh_l2`, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json',
+                              'X-Requested-With': 'fetch'},
+                    body: JSON.stringify({on: on}),
+                });
+            if (!r.ok) {
+                const j = await r.json().catch(() => ({}));
+                throw new Error(j.error || ('HTTP ' + r.status));
+            }
+        } catch (e) {
+            el.checked = !on;
+            alert(`Auto-refresh L2 not changed: ${e.message || e}`);
+        }
+    }
+    </script>
     <a href="/" class="back-link">Back to fire list</a>
     {{{ logout_link }}}
 </header>
@@ -4784,6 +4820,7 @@ function syncDateSelectButton() {
 function closeDatePicker() {
     const d = document.getElementById('date-picker');
     if (d) d.style.display = 'none';
+    if (_l2DatesPoll) { clearTimeout(_l2DatesPoll); _l2DatesPoll = null; }
 }
 
 // Cloud cover for the dates on screen, keyed by YYYYMMDD.
@@ -5104,6 +5141,8 @@ async function openDatePicker() {
         + 'acquisition dates ...</div>';
     if (note) note.textContent = '';
     if (prog) { prog.style.display = 'none'; prog.textContent = ''; }
+    if (_l2DatesPoll) { clearTimeout(_l2DatesPoll); _l2DatesPoll = null; }
+    paintMirrorListing(null);
     dlg.style.display = 'flex';
 
     // Which kind of source is selected decides what this dialog is
@@ -5137,74 +5176,186 @@ async function openDatePicker() {
                 + `${j.error || ('HTTP ' + r.status)}</div>`;
             return;
         }
-        _dateRows = j.dates || [];
+        _l2DatesSig = '';
+        renderL2DateRows(j, true);
         if (!_dateRows.length) {
-            list.innerHTML = '<div style="color:#a33">No Sentinel-2 '
-                + 'acquisitions found for the tiles covering this '
-                + 'AOI.</div>';
+            scheduleL2DatesPoll(j);
             return;
         }
-        const sel = j.selected || j.newest || '';
-        // Checkboxes: several dates can be built in one go, which is
-        // the difference between choosing a date and stocking the menu
-        // with the days worth comparing.
-        list.innerHTML = _dateRows.map((d) => {
-            const pretty = `${d.date.slice(0, 4)}-${d.date.slice(4, 6)}`
-                + `-${d.date.slice(6, 8)}`;
-            // One truth for the tick and the label: the SERVER's.
-            //
-            // d.built is recomputed from disk every time this dialog
-            // opens -- the stack, its header and its date sidecar all
-            // present. The client's product list is a cache, and after
-            // deleting a product it still claimed the product existed,
-            // so a date that had just been deleted was offered as
-            // "ready". Whichever answer is fresher should win, and
-            // that is always the server's.
-            const _isBuilt = !!d.built;
-            const built = _isBuilt
-                ? '<span style="color:#2d8a4e">ready</span>'
-                : '<span style="color:#888">builds on apply</span>';
-            const newestTag = (d.date === j.newest)
-                ? ' <span style="color:#3a7bd5">(most recent)</span>' : '';
-            // What actually went into this product, once built. Wraps
-            // rather than truncating: with several tiles and a deep
-            // backfill the list is the interesting part of the row.
-            const src = (d.sources && d.sources.length)
-                ? `<div style="color:#555;font-size:11px;
-                               font-family:monospace;padding-left:1.6em;
-                               word-break:break-word">
-                     went in: ${d.sources.join(', ')}
-                   </div>`
-                : '';
-            return `
-            <div style="padding:4px 0">
-              <label style="display:flex;align-items:center;gap:8px;
-                            font-size:12px;cursor:pointer">
-                <input type="checkbox" name="l2-date" class="date-pick"
-                       value="${d.date}"
-                       ${_isBuilt
-                         ? 'disabled data-ready="1" title="Already built"'
-                         : ''}
-                       ${(d.date === sel && !_isBuilt) ? 'checked' : ''}>
-                <span data-cloud-day="${d.date}">${cloudCell(d.date)}</span>
-                <span style="min-width:6.5em">${pretty}</span>
-                <span style="color:#888;min-width:7em">${d.zips} zip(s),
-                      ${d.tiles.length} tile(s)</span>
-                <span>${built}${newestTag}</span>
-              </label>
-              ${src}
-            </div>`;
-        }).join('');
         loadCloudCover(_dateRows.map((d) => d.date));
         if (note) {
             note.textContent = 'The composite starts from the selected '
                 + 'date and fills gaps with earlier acquisitions, '
                 + 'exactly as the default does. Dates marked "ready" '
-                + 'are already built and switch immediately.';
+                + 'are already built and switch immediately. Dates '
+                + 'with scenes only on the AWS mirror download their '
+                + 'bands (not the whole archive) when built.';
         }
+        scheduleL2DatesPoll(j);
     } catch (err) {
         list.innerHTML = `<div style="color:#a33">${err.message}</div>`;
     }
+}
+
+// The L2 date rows, drawn from an /l2_dates answer.
+//
+// Redrawn while the mirror is still being listed, so dates appear as
+// their days are listed; the operator's ticks and scroll position are
+// kept across redraws, and a redraw is skipped when nothing changed.
+let _l2DatesPoll = null;
+let _l2DatesSig = '';
+
+function renderL2DateRows(j, first) {
+    const list = document.getElementById('date-picker-list');
+    if (!list) return;
+    const rows = j.dates || [];
+    const sig = JSON.stringify(rows.map((d) => [d.date, !!d.built,
+        d.origin || '', d.download_mb || 0, (d.tiles || []).length,
+        d.zips || 0, (d.sources || []).length])) + '|' + (j.newest || '');
+    paintMirrorListing(j.mirror || null);
+    if (!first && sig === _l2DatesSig) return;
+    _l2DatesSig = sig;
+    const kept = first ? null : new Set(
+        [...list.querySelectorAll('input.date-pick:checked')]
+            .map((el) => el.value));
+    const scroll = list.scrollTop;
+    _dateRows = rows;
+    if (!_dateRows.length) {
+        const m = j.mirror || {};
+        list.innerHTML = (m.busy
+            ? '<div style="color:#888">No acquisitions found yet; still '
+              + 'listing the AWS mirror ...</div>'
+            : '<div style="color:#a33">No Sentinel-2 acquisitions found '
+              + 'for the tiles covering this AOI.</div>');
+        return;
+    }
+    const sel = j.selected || j.newest || '';
+    // Checkboxes: several dates can be built in one go, which is
+    // the difference between choosing a date and stocking the menu
+    // with the days worth comparing.
+    list.innerHTML = _dateRows.map((d) => {
+        const pretty = `${d.date.slice(0, 4)}-${d.date.slice(4, 6)}`
+            + `-${d.date.slice(6, 8)}`;
+        // One truth for the tick and the label: the SERVER's.
+        //
+        // d.built is recomputed from disk every time this dialog
+        // opens -- the stack, its header and its date sidecar all
+        // present. The client's product list is a cache, and after
+        // deleting a product it still claimed the product existed,
+        // so a date that had just been deleted was offered as
+        // "ready". Whichever answer is fresher should win, and
+        // that is always the server's.
+        const _isBuilt = !!d.built;
+        // Where the date's scenes are: all local; some tiles only on
+        // the mirror; or only on the mirror. Not built yet, the last
+        // two download those tiles' bands when built.
+        const origin = d.origin || 'local';
+        const mb = d.download_mb || 0;
+        const nOnly = (d.mirror_only_tiles || []).length;
+        let built;
+        if (_isBuilt) {
+            built = '<span style="color:#2d8a4e">ready</span>';
+        } else if (origin === 'mirror') {
+            built = `<span style="color:#3a7bd5" title="All of this `
+                + `date's scenes are on the AWS mirror only; their `
+                + `bands are downloaded when it is built">download `
+                + `${mb ? '\u2248' + mb + ' MB ' : ''}+ builds on apply`
+                + `</span>`;
+        } else if (origin === 'partial') {
+            built = `<span style="color:#b8860b" title="${nOnly} of `
+                + `${(d.tiles || []).length} tile(s) are on the AWS `
+                + `mirror only; their bands are downloaded when it is `
+                + `built">builds on apply \u00b7 ${nOnly} tile(s) `
+                + `from mirror${mb ? ' (\u2248' + mb + ' MB)' : ''}`
+                + `</span>`;
+        } else {
+            built = '<span style="color:#888">builds on apply</span>';
+        }
+        const newestTag = (d.date === j.newest)
+            ? ' <span style="color:#3a7bd5">(most recent)</span>' : '';
+        // What actually went into this product, once built. Wraps
+        // rather than truncating: with several tiles and a deep
+        // backfill the list is the interesting part of the row.
+        const src = (d.sources && d.sources.length)
+            ? `<div style="color:#555;font-size:11px;
+                           font-family:monospace;padding-left:1.6em;
+                           word-break:break-word">
+                 went in: ${d.sources.join(', ')}
+               </div>`
+            : '';
+        const tick = kept
+            ? (kept.has(d.date) && !_isBuilt)
+            : (d.date === sel && !_isBuilt);
+        return `
+        <div style="padding:4px 0">
+          <label style="display:flex;align-items:center;gap:8px;
+                        font-size:12px;cursor:pointer">
+            <input type="checkbox" name="l2-date" class="date-pick"
+                   value="${d.date}"
+                   ${_isBuilt
+                     ? 'disabled data-ready="1" title="Already built"'
+                     : ''}
+                   ${tick ? 'checked' : ''}>
+            <span data-cloud-day="${d.date}">${cloudCell(d.date)}</span>
+            <span style="min-width:6.5em">${pretty}</span>
+            <span style="color:#888;min-width:7em">${d.zips} zip(s),
+                  ${(d.tiles || []).length} tile(s)</span>
+            <span>${built}${newestTag}</span>
+          </label>
+          ${src}
+        </div>`;
+    }).join('');
+    if (!first) list.scrollTop = scroll;
+    // A batch running locks the dialog; a redraw must not unlock it.
+    if (_dateApplying || _buildWatch) setApplyEnabled(false);
+}
+
+// One line on how far the mirror listing has got for this AOI.
+function paintMirrorListing(m) {
+    const el = document.getElementById('mirror-listing-status');
+    if (!el) return;
+    if (!m || !m.total_days) {
+        el.style.display = 'none';
+        el.textContent = '';
+        return;
+    }
+    const listed = m.total_days - (m.pending_days || 0)
+        - (m.failed_days || 0);
+    const fail = m.failed_days
+        ? ` \u00b7 ${m.failed_days} day(s) could not be listed` : '';
+    el.textContent = m.busy
+        ? `Listing the AWS mirror: ${listed} of ${m.total_days} day(s)`
+          + `${fail}`
+        : `AWS mirror: ${listed} of ${m.total_days} day(s) listed${fail}`;
+    el.style.color = m.failed_days && !m.busy ? '#a33' : '#666';
+    el.style.display = '';
+}
+
+function scheduleL2DatesPoll(j) {
+    if (_l2DatesPoll) { clearTimeout(_l2DatesPoll); _l2DatesPoll = null; }
+    const m = (j && j.mirror) || {};
+    if (!m.busy) return;
+    _l2DatesPoll = setTimeout(async () => {
+        _l2DatesPoll = null;
+        const dlg = document.getElementById('date-picker');
+        if (!dlg || dlg.style.display === 'none'
+                || _datePickerMode !== 'l2') return;
+        try {
+            const r = await fetch(
+                `/api/fire/${encodeURIComponent(FIRE)}/l2_dates`);
+            const jj = await r.json();
+            if (!r.ok || jj.error) return;
+            if (dlg.style.display === 'none'
+                    || _datePickerMode !== 'l2') return;
+            const before = _dateRows.map((d) => d.date).join(',');
+            renderL2DateRows(jj, false);
+            const after = _dateRows.map((d) => d.date).join(',');
+            if (after !== before && _dateRows.length) {
+                loadCloudCover(_dateRows.map((d) => d.date));
+            }
+            scheduleL2DatesPoll(jj);
+        } catch (_) { /* the next open tries again */ }
+    }, 3000);
 }
 
 // Build (or select) a dated MRAP composite for this AOI.
@@ -12755,6 +12906,8 @@ restoreMethodToggle();
          style="padding:8px 16px;font-size:11px;color:#666"></div>
     <!-- Scrolls: an AOI with several tiles can have many dates. -->
     <div id="cloud-status" style="font-size:11px;color:#666;padding:2px 0 6px 0;display:none"></div>
+    <div id="mirror-listing-status"
+         style="font-size:11px;color:#666;padding:0 16px 6px;display:none"></div>
         <div id="date-picker-list"
          style="overflow:auto;padding:4px 16px 12px;flex:1;
                 min-height:80px"></div>

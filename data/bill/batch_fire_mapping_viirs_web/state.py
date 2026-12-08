@@ -201,6 +201,10 @@ class FireInfo:
     # Empty means 'the most recent available', which is what
     # every fire built before this feature used.
     l2_start_date: str = ""
+    # Keep the newest L2 product current from local zips AND the AWS
+    # mirror ("auto-refresh L2"). On for fires created from now on; a
+    # fire saved before the setting existed loads with it off.
+    auto_refresh_l2: bool = False
     # Deleted from the list. Distinct from `hidden`, which is a
     # reversible admin action: a removed fire has had its products
     # purged, must not appear anywhere, and must not hold its name.

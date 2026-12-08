@@ -516,7 +516,7 @@ STATE_FIELDS = (
     'fire_year', 'created_at', 'bbox_native', 'bbox_wgs84',
     'padding_used', 'crop_w', 'crop_h',
     'viirs_start_date', 'viirs_end_date', 'acc_start', 'acc_end',
-    'l2_start_date',
+    'l2_start_date', 'auto_refresh_l2',
     # what is loaded, and what the operator chose
     'post_source', 'user_product', 'crop_bin', 'cache_dir',
     'accepted_dir', 'hint_bin', 'viirs_bin', 'perim_bin',

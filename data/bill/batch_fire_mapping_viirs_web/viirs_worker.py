@@ -746,19 +746,33 @@ def _viirs_worker(fire: FireInfo) -> None:
 
         # An explicit request wins; otherwise the newest Sentinel-2
         # acquisition over this AOI, which is what "L2 recent" means.
-        _initial_l2_date = getattr(fire, 'l2_start_date', '') or ''
-        if (not _initial_l2_date
-                and (getattr(fire, 'post_source', 'l2') or 'l2') == 'l2'):
+        # With auto-refresh L2 on, "newest" includes the AWS mirror and
+        # the build may take scenes from it; if that fails, the newest
+        # local acquisition is built from local zips instead.
+        _explicit_l2 = getattr(fire, 'l2_start_date', '') or ''
+        _initial_l2_date = _explicit_l2
+        _local_l2_date = ''
+        _is_l2 = (getattr(fire, 'post_source', 'l2') or 'l2') == 'l2'
+        if not _initial_l2_date and _is_l2:
             try:
                 from .prepare import l2_reference_date
-                _initial_l2_date = l2_reference_date(fire)
+                _local_l2_date = l2_reference_date(fire)
+                _initial_l2_date = _local_l2_date
+                if getattr(fire, 'auto_refresh_l2', False):
+                    _initial_l2_date = (l2_reference_date(
+                        fire, use_mirror=True) or _local_l2_date)
             except Exception as _rexc:
                 sys.stderr.write(
                     f'[viirs_worker] {fire.fire_numbe}: L2 reference '
                     f'date unavailable ({_rexc}); building the default\n')
-
         try:
-            stack_info = ensure_aoi_stack(
+            from .prepare import l2_mirror_allowed
+            _l2_mirror = _is_l2 and l2_mirror_allowed(fire, _explicit_l2)
+        except Exception:
+            _l2_mirror = False
+
+        def _build_primary(l2_date, allow_mirror):
+            return ensure_aoi_stack(
                 fire.fire_numbe, fire.bbox_native,
                 progress_cb=_stack_progress,
                 instance_key=getattr(state, 'shared_root', '') or '',
@@ -774,10 +788,31 @@ def _viirs_worker(fire: FireInfo) -> None:
             # mosaic that happened to be newest. Naming the acquisition
             # makes the file <prefix>_l2_d<acq>.bin, and the date shown
             # in Sources is then the date of the imagery in it.
-            l2_start_date=_initial_l2_date)
+            l2_start_date=l2_date,
+            l2_allow_mirror=allow_mirror)
+
+        try:
+            stack_info = _build_primary(_initial_l2_date, _l2_mirror)
         except AoiStackError as exc:
-            raise WorkerError(f'AOI stack build failed: {exc}')
+            if not (_l2_mirror and not _explicit_l2 and _local_l2_date):
+                raise WorkerError(f'AOI stack build failed: {exc}')
+            fire.console_log.append(
+                f'  L2 {_initial_l2_date} with mirror scenes failed '
+                f'({exc}); building {_local_l2_date} from local zips')
+            try:
+                stack_info = _build_primary(_local_l2_date, False)
+            except AoiStackError as exc2:
+                raise WorkerError(f'AOI stack build failed: {exc2}')
         crop_bin = stack_info['path']
+
+        # Cloud cover for this AOI's tiles over every date on the
+        # mirror, read in the background so the Date select menu has
+        # it when it is opened.
+        try:
+            from .prepare import prefetch_mirror_metadata
+            prefetch_mirror_metadata(fire)
+        except Exception:
+            pass
 
         # The second default product, built HERE and synchronously.
         #

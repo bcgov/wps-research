@@ -2981,7 +2981,9 @@ def _switch_post_source_locked(fire: FireInfo, source: str) -> dict:
                 log_cb=lambda m: fire.console_log.append(m.rstrip()),
                 # Per-date L2 composites: empty means 'most recent',
                 # which is the historical behaviour.
-                l2_start_date=getattr(fire, 'l2_start_date', ''))
+                l2_start_date=getattr(fire, 'l2_start_date', ''),
+                l2_allow_mirror=l2_mirror_allowed(
+                    fire, getattr(fire, 'l2_start_date', '')))
     except AoiStackError as exc:
         fire.progress = {}
         return {'ok': False, 'error': str(exc)}
@@ -3377,7 +3379,9 @@ def ensure_fire_stack_present(fire: FireInfo) -> dict:
                     or state.raster_path),
             # Per-date L2 composites: empty means 'most recent',
             # which is the historical behaviour.
-            l2_start_date=getattr(fire, 'l2_start_date', ''))
+            l2_start_date=getattr(fire, 'l2_start_date', ''),
+            l2_allow_mirror=l2_mirror_allowed(
+                fire, getattr(fire, 'l2_start_date', '')))
     fire.crop_bin = info['path']
     if info.get('width'):
         fire.crop_w = info['width']
@@ -3583,7 +3587,9 @@ def _prepare_fire_sync(fire_numbe: str, padding: float | None = None):
             # happened to be newest. Naming the acquisition makes the
             # file <prefix>_l2_d<acq>.bin and the listed date the one
             # the imagery actually came from.
-            l2_start_date=_creation_l2_date)
+            l2_start_date=_creation_l2_date,
+            l2_allow_mirror=l2_mirror_allowed(
+                fire, getattr(fire, 'l2_start_date', '') or ''))
 
     try:
         try:
@@ -4430,7 +4436,55 @@ def mrap_reference_date() -> str:
         return ''
 
 
-def l2_reference_date(fire: FireInfo, bbox=None) -> str:
+def l2_mirror_allowed(fire, l2_start_date: str = '') -> bool:
+    """May an L2 build for *fire* take scenes from the AWS mirror?
+
+    Yes for a dated product (the operator chose that date, and it may be
+    a date only the mirror has -- built from local zips alone it would
+    silently hold older imagery under that date's name), and for any L2
+    product of a fire with auto-refresh L2 on. Otherwise local zips
+    only, as before.
+    """
+    return bool(l2_start_date) or bool(getattr(fire, 'auto_refresh_l2',
+                                               False))
+
+
+def _aoi_tiles(fire, bbox=None) -> list:
+    """Sentinel-2 tiles ('10UFB') intersecting the fire's AOI."""
+    from osgeo import gdal
+    from .l2_recent import tiles_intersecting_bbox
+    box = bbox if bbox is not None else getattr(fire, 'bbox_native', None)
+    ref = (state.rasters_by_year.get(fire.fire_year)
+           or state.raster_path)
+    if not box or not ref:
+        return []
+    ds = gdal.Open(ref, gdal.GA_ReadOnly)
+    proj = ds.GetProjection() if ds is not None else ''
+    ds = None
+    return tiles_intersecting_bbox(box, proj) if proj else []
+
+
+def prefetch_mirror_metadata(fire, bbox=None) -> int:
+    """Queue mirror listing and cloud reads for this AOI's tiles over
+    every day back to the floor date, behind interactive requests."""
+    try:
+        from . import s2_mirror
+        if not s2_mirror.index_root():
+            return 0
+        tiles = _aoi_tiles(fire, bbox)
+        if not tiles:
+            return 0
+        return s2_mirror.request(s2_mirror.all_days(), tiles,
+                                 s2_mirror.CLS_BACKGROUND)
+    except Exception as exc:
+        sys.stderr.write(
+            f'[mirror] {getattr(fire, "fire_numbe", "?")}: metadata '
+            f'prefetch not queued: {exc}\n')
+        return 0
+
+
+def l2_reference_date(fire: FireInfo, bbox=None,
+                      use_mirror: bool = False) -> str:
     """Newest Sentinel-2 acquisition available over this AOI, or ''.
 
     '' means "could not be determined" -- not "none exists" -- so the
@@ -4439,19 +4493,36 @@ def l2_reference_date(fire: FireInfo, bbox=None) -> str:
 
     *bbox* overrides the fire's own: during creation the crop box is
     known before it has been stored on the fire.
+
+    *use_mirror*: the newer of the local zips and the AWS mirror.
     """
+    local = ''
     try:
         from .l2_recent import available_acq_dates
         ref = (state.rasters_by_year.get(fire.fire_year)
                or state.raster_path)
         box = bbox if bbox is not None else fire.bbox_native
         dates = available_acq_dates(box, ref_raster=ref)
-        return (dates[0]['date'] if dates else '')
+        local = (dates[0]['date'] if dates else '')
     except Exception as exc:
         sys.stderr.write(
             f'[refdate] {getattr(fire, "fire_numbe", "?")}: Sentinel-2 '
             f'dates unavailable ({exc})\n')
-        return ''
+        if not use_mirror:
+            return ''
+    if not use_mirror:
+        return local
+    remote = ''
+    try:
+        from . import s2_mirror
+        tiles = _aoi_tiles(fire, bbox)
+        if tiles and s2_mirror.index_root():
+            remote = s2_mirror.newest_scene_day(tiles, not_before=local)
+    except Exception as exc:
+        sys.stderr.write(
+            f'[refdate] {getattr(fire, "fire_numbe", "?")}: mirror '
+            f'dates unavailable ({exc})\n')
+    return max(local, remote)
 
 
 def existing_product_keys(fire: FireInfo) -> set:
@@ -4482,7 +4553,8 @@ def existing_product_keys(fire: FireInfo) -> set:
 
 def ensure_default_products(fire: FireInfo, log=None,
                             ref_raster: str = '',
-                            instance_key: str = '') -> dict:
+                            instance_key: str = '',
+                            kinds=('mrap', 'l2')) -> dict:
     """Give this fire the newest product of BOTH kinds, each dated by
     its own reference date. Builds only what is missing.
 
@@ -4498,6 +4570,12 @@ def ensure_default_products(fire: FireInfo, log=None,
     A product whose key already exists is never rebuilt, which is what
     keeps a quiet week from accumulating identical layers under
     different dates.
+
+    With auto-refresh L2 on, the L2 reference date is the newest of the
+    local zips and the AWS mirror, and the build may take scenes from
+    the mirror; if that build fails, the newest local date is built
+    from local zips instead. Off: local zips only, as before.
+    *kinds* limits which of the two are considered.
     """
     out = {'mrap': '', 'l2': '', 'built': [], 'skipped': []}
     if not fire or not getattr(fire, 'bbox_native', None):
@@ -4536,11 +4614,21 @@ def ensure_default_products(fire: FireInfo, log=None,
         f'[refresh] {fn}: products already present: '
         f'{sorted(have) or "none"}\n')
 
-    out['mrap'] = mrap_reference_date()
-    out['l2'] = l2_reference_date(fire)
+    out['mrap'] = mrap_reference_date() if 'mrap' in kinds else ''
+    out['l2'] = l2_reference_date(fire) if 'l2' in kinds else ''
+    l2_local = out['l2']
+    auto = bool(getattr(fire, 'auto_refresh_l2', False))
+    if auto and 'l2' in kinds:
+        out['l2'] = l2_reference_date(fire, use_mirror=True) or l2_local
+        if out['l2'] != l2_local:
+            _say(f'[refresh] {fn}: auto-refresh L2: newest acquisition '
+                 f'is {out["l2"]} on the AWS mirror (local: '
+                 f'{l2_local or "none"})')
 
     wanted = []
-    if out['mrap']:
+    if 'mrap' not in kinds:
+        pass
+    elif out['mrap']:
         wanted.append(('mrap', f'mrap_p{out["mrap"]}',
                        {'mrap_date': out['mrap']}))
     else:
@@ -4550,25 +4638,30 @@ def ensure_default_products(fire: FireInfo, log=None,
         _say(f'[refresh] {fn}: no MRAP reference date -- no readable '
              f'<date>_mrap.bin was found, so no MRAP composite can be '
              f'built')
-    if out['l2']:
+    if 'l2' not in kinds:
+        pass
+    elif out['l2']:
         wanted.append(('l2', f'l2_d{out["l2"]}',
-                       {'l2_start_date': out['l2']}))
+                       {'l2_start_date': out['l2'],
+                        'l2_allow_mirror': auto}))
     else:
         _say(f'[refresh] {fn}: no L2 reference date -- no Sentinel-2 '
              f'zip was found on a tile intersecting this AOI, so no '
              f'L2 recent product can be built')
 
-    for src, key, kw in wanted:
+    def _build(src, key, kw) -> bool:
+        """True when the product is present afterwards (or skipped on
+        purpose); False when its build failed."""
         if key in have:
             out['skipped'].append(key)
             _say(f'[refresh] {fn}: {key} is already present; not '
                  f'rebuilding it')
-            continue
+            return True
         if product_tombstone(fire, key):
             out['skipped'].append(key)
             _say(f'[refresh] {fn}: {key} was deleted by the operator; '
                  f'not rebuilding it')
-            continue
+            return True
         try:
             info = ensure_aoi_stack(
                 fire.fire_numbe, fire.bbox_native,
@@ -4576,17 +4669,29 @@ def ensure_default_products(fire: FireInfo, log=None,
                 ref_raster=ref, **kw)
             path = (info or {}).get('path', '')
             out['built'].append(key)
+            have.add(key)
             _say(f'[refresh] {fn}: built {key} from '
                  f'{os.path.basename(path)}')
             try:
                 warm_product_artifacts(fire, path)
             except Exception as wexc:
                 sys.stderr.write(f'[refresh] {fn}: warm failed: {wexc}\n')
+            return True
         except AoiStackError as exc:
             _say(f'[refresh] {fn}: {key} could not be built: {exc}')
         except Exception as exc:
             _say(f'[refresh] {fn}: {key} could not be built: '
                  f'{type(exc).__name__}: {exc}')
+        return False
+
+    for src, key, kw in wanted:
+        ok = _build(src, key, kw)
+        if (not ok and src == 'l2' and kw.get('l2_allow_mirror')
+                and l2_local):
+            _say(f'[refresh] {fn}: building the newest local '
+                 f'acquisition, {l2_local}, from local zips instead')
+            _build('l2', f'l2_d{l2_local}',
+                   {'l2_start_date': l2_local, 'l2_allow_mirror': False})
 
     if not wanted:
         _say(f'[refresh] {fn}: neither reference date could be '
@@ -4688,6 +4793,79 @@ def refresh_products_for_all_fires(delay_s: float = 20.0) -> None:
 
     threading.Thread(target=_run, daemon=True,
                      name='startup-products').start()
+
+
+def refresh_auto_l2_fires(names=None) -> dict:
+    """Bring the newest L2 product up to date for fires with
+    auto-refresh L2 on (all of them, or just *names*).
+
+    Only the L2 kind is considered; the MRAP composite is refreshed at
+    start-up as before. A fire being prepared or mapped is skipped and
+    picked up on the next pass.
+    """
+    try:
+        with state.lock:
+            cand = (list(names) if names is not None
+                    else list(state.fires.keys()))
+    except Exception:
+        return {'built': [], 'checked': 0}
+    built, checked = [], 0
+    for fn in cand:
+        fire = state.fires.get(fn)
+        if (fire is None or not getattr(fire, 'auto_refresh_l2', False)
+                or not getattr(fire, 'bbox_native', None)
+                or getattr(fire, 'removed', False)):
+            continue
+        if getattr(fire, 'status', None) in (FireStatus.PREPARING,
+                                             FireStatus.MAPPING):
+            continue
+        checked += 1
+        try:
+            res = ensure_default_products(fire, kinds=('l2',))
+            built.extend(f'{fn}:{k}' for k in res.get('built') or [])
+        except Exception as exc:
+            sys.stderr.write(f'[auto-l2] {fn}: refresh failed: '
+                             f'{type(exc).__name__}: {exc}\n')
+    if built:
+        try:
+            from .durable import mirror_in_background
+            mirror_in_background()
+        except Exception:
+            pass
+    sys.stderr.write(f'[auto-l2] checked {checked} fire(s); built '
+                     f'{", ".join(built) or "nothing"}\n')
+    return {'built': built, 'checked': checked}
+
+
+_auto_l2_thread = None
+
+
+def start_l2_auto_refresh() -> bool:
+    """Run refresh_auto_l2_fires every FIRE_L2_AUTO_REFRESH_HOURS hours
+    (default 3; 0 disables). The start-up refresh covers the first pass."""
+    import threading
+    global _auto_l2_thread
+    try:
+        hours = float(os.environ.get('FIRE_L2_AUTO_REFRESH_HOURS', '3')
+                      or 0)
+    except ValueError:
+        hours = 3.0
+    if hours <= 0 or (_auto_l2_thread is not None
+                      and _auto_l2_thread.is_alive()):
+        return False
+
+    def _loop():
+        while True:
+            time.sleep(hours * 3600.0)
+            try:
+                refresh_auto_l2_fires()
+            except Exception as exc:
+                sys.stderr.write(f'[auto-l2] pass failed: {exc}\n')
+
+    _auto_l2_thread = threading.Thread(target=_loop, daemon=True,
+                                       name='auto-l2-refresh')
+    _auto_l2_thread.start()
+    return True
 
 
 # ---------------------------------------------------------------------

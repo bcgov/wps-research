@@ -834,6 +834,7 @@ def resolve_stack_for_source(fire, want_src: str, log=None,
                     + f' -> {base}')
             return fire.crop_bin
     from .aoi_stack import ensure_aoi_stack
+    from .prepare import l2_mirror_allowed
     # instance_key MUST be passed.
     #
     # The identity hash is sha1(instance_key + NUL + name). Omitting it
@@ -844,6 +845,9 @@ def resolve_stack_for_source(fire, want_src: str, log=None,
     # built on an AOI the fire no longer had.
     info = ensure_aoi_stack(fire.fire_numbe, fire.bbox_native,
                             post_source=src, l2_start_date=date,
+                            l2_allow_mirror=(src == 'l2'
+                                             and l2_mirror_allowed(
+                                                 fire, date)),
                             instance_key=(getattr(state, 'shared_root',
                                                   '') or ''))
     path = info['path'] if isinstance(info, dict) else info

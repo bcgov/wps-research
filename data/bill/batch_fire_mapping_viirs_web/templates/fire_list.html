@@ -32,6 +32,30 @@
              onchange="saveOpenWhenReady()">
       Open immediately
     </label>
+    <!-- Sentinel-2 mirror metadata: every BC scene on the AWS mirror
+         back to 2023-01-01, with its cloud cover. The button runs the
+         full query once; afterwards it is replaced by a persistent
+         "Auto-update metadata" setting. -->
+    <button id="btn-metadata-query" class="btn btn-secondary"
+            style="font-size:11px;padding:3px 10px;margin-left:10px;
+                   display:none"
+            title="List every Sentinel-2 L2A scene over BC on the AWS
+                   mirror back to 2023-01-01 and read its cloud cover.
+                   Runs in the background at the lowest priority; the
+                   Date select menus use the results."
+            onclick="startMetadataQuery()">Metadata query</button>
+    <label id="mirror-auto-wrap"
+           title="Every 6 hours, list new days on the AWS mirror (and
+                  retry any that failed) and read the cloud cover of
+                  any new BC scene."
+           style="font-size:11px;margin-left:10px;display:none;
+                  align-items:center;gap:4px;cursor:pointer">
+      <input type="checkbox" id="mirror-auto-update"
+             onchange="setMirrorAutoUpdate(this.checked)">
+      Auto-update metadata
+    </label>
+    <span id="mirror-status" style="font-size:11px;color:#666;
+          margin-left:6px"></span>
     <img src="/static/BC-Wildfire-Service-logo.png" alt="BC Wildfire Service" class="header-logo">
 </header>
 
@@ -195,6 +219,9 @@
             <th data-key="agreement_pct">Agreement<span class="help" tabindex="0" aria-label="About agreement" aria-expanded="false" data-tip="How closely the ML-classified burn matches the hint mask (VIIRS hotspot polygon). 100% = exact match; lower values may indicate the ML disagreed with the hint or the hint was loose. A sanity check, not ground truth.">?</span> <span class="sort-arrow"></span></th>
             <th data-key="created_at">Created <span class="sort-arrow"></span></th>
             <th data-key="status">Status<span class="help" tabindex="0" aria-label="About status" aria-expanded="false" data-tip="pending = never opened. preparing/ready = crop being built or ready to map. mapping = ML running. mapped = result available, awaiting review. accepted = a run was approved and copied to the canonical output folder. error = a step failed (see console in the fire page).">?</span> <span class="sort-arrow"></span></th>
+            <th title="Keep this incident's newest L2 recent product
+                current from local zips and the AWS mirror. On for
+                incidents created from now on.">Auto-refresh L2</th>
             <th>Settings</th>
             <th>Action</th>
         </tr>
@@ -758,6 +785,7 @@ function render() {
             <td>${agr}</td>
             <td style="white-space:nowrap">${fmtCreated(f.created_at)}</td>
             <td>${prevBadge}${badge}${subStage}${buildBadge(f)}${errMsg}</td>
+            <td style="text-align:center"><input type="checkbox" class="auto-l2-check" title="Auto-refresh L2" ${f.auto_refresh_l2 ? 'checked' : ''} onchange="setAutoRefreshL2('${fireEnc}', this.checked, this)"></td>
             <td>${overrideBadge}<button class="btn btn-secondary" style="font-size:11px;padding:2px 6px" onclick="openOverrideModal('${fireEnc}')">Edit</button></td>
             <td><a href="/fire/${fireEnc}" class="btn" onclick="markFireOpened('${fireEnc}')" onmouseenter="prefetchFirePreview('${fireEnc}', ${f.created_at || 0})">Open</a>${cancelBtn}</td>
         `;
@@ -1332,6 +1360,123 @@ async function refreshFires() {
 // dump; the cost on the server is negligible. The render() call early-
 // exits when JSON hasn't changed, so unchanged ticks are nearly free.
 setInterval(refreshFires, 2000);
+
+// -----------------------------------------------------------------------
+// Auto-refresh L2 (per incident, persistent)
+// -----------------------------------------------------------------------
+async function setAutoRefreshL2(fireEnc, on, el) {
+    const name = decodeURIComponent(fireEnc);
+    // Optimistic: the row shows the new state at once, and the next
+    // poll would otherwise redraw the old one.
+    const f = allFires.find((x) => x.fire_numbe === name);
+    const prev = f ? !!f.auto_refresh_l2 : !on;
+    if (f) f.auto_refresh_l2 = on;
+    try {
+        const r = await fetch(`/api/fire/${fireEnc}/auto_refresh_l2`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json',
+                      'X-Requested-With': 'fetch'},
+            body: JSON.stringify({on: !!on}),
+        });
+        if (!r.ok) {
+            const j = await r.json().catch(() => ({}));
+            throw new Error(j.error || ('HTTP ' + r.status));
+        }
+    } catch (e) {
+        if (f) f.auto_refresh_l2 = prev;
+        if (el) el.checked = prev;
+        alert(`Auto-refresh L2 not changed: ${e.message || e}`);
+    }
+    lastFiresJSON = '';
+    refreshFires();
+}
+
+// -----------------------------------------------------------------------
+// Sentinel-2 mirror metadata (Metadata query / Auto-update metadata)
+// -----------------------------------------------------------------------
+let _mirrorPoll = null;
+
+function paintMirrorStatus(s) {
+    const btn = document.getElementById('btn-metadata-query');
+    const wrap = document.getElementById('mirror-auto-wrap');
+    const chk = document.getElementById('mirror-auto-update');
+    const st = document.getElementById('mirror-status');
+    if (!btn || !wrap || !st) return;
+    if (!s || s.error || !s.root) {
+        btn.style.display = 'none';
+        wrap.style.display = 'none';
+        st.textContent = '';
+        return;
+    }
+    const c = s.crawl || {};
+    const ranOnce = !!c.completed_at;
+    btn.style.display = ranOnce ? 'none' : '';
+    btn.disabled = !!c.running;
+    wrap.style.display = ranOnce ? 'inline-flex' : 'none';
+    if (chk) chk.checked = !!s.auto_update;
+    const listed = (c.days_listed != null)
+        ? `${Number(c.days_listed).toLocaleString()} of `
+          + `${Number(c.days_total || 0).toLocaleString()} days listed, `
+          + `${Number(c.scenes_with_cloud || 0).toLocaleString()} of `
+          + `${Number(c.scenes_total || 0).toLocaleString()} scenes `
+          + `with cloud cover`
+        : '';
+    st.textContent = c.running
+        ? `Metadata query running: ${listed}`
+        : (ranOnce || c.started_at ? listed : '');
+}
+
+async function pollMirrorStatus() {
+    if (_mirrorPoll) { clearTimeout(_mirrorPoll); _mirrorPoll = null; }
+    let s = null;
+    try {
+        const r = await fetch('/api/mirror/status');
+        s = await r.json();
+    } catch (_) { s = null; }
+    paintMirrorStatus(s);
+    const running = !!(s && s.crawl && s.crawl.running);
+    _mirrorPoll = setTimeout(pollMirrorStatus, running ? 5000 : 60000);
+}
+
+async function startMetadataQuery() {
+    const btn = document.getElementById('btn-metadata-query');
+    if (btn) btn.disabled = true;
+    try {
+        const r = await fetch('/api/mirror/metadata_query', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json',
+                      'X-Requested-With': 'fetch'},
+            body: '{}',
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok || j.error) throw new Error(j.error || ('HTTP ' + r.status));
+        paintMirrorStatus(j);
+    } catch (e) {
+        if (btn) btn.disabled = false;
+        alert(`Metadata query not started: ${e.message || e}`);
+    }
+    pollMirrorStatus();
+}
+
+async function setMirrorAutoUpdate(on) {
+    try {
+        const r = await fetch('/api/mirror/auto_update', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json',
+                      'X-Requested-With': 'fetch'},
+            body: JSON.stringify({on: !!on}),
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok || j.error) throw new Error(j.error || ('HTTP ' + r.status));
+        paintMirrorStatus(j);
+    } catch (e) {
+        const chk = document.getElementById('mirror-auto-update');
+        if (chk) chk.checked = !on;
+        alert(`Auto-update metadata not changed: ${e.message || e}`);
+    }
+}
+
+pollMirrorStatus();
 
 // -----------------------------------------------------------------------
 // Download PDF report of accepted fires

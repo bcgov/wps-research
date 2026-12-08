@@ -225,6 +225,7 @@ class BaseHandler:
         (re.compile(
             r'^/api/fire/(?P<fire_numbe>[^/]+)/build_status$'),
          'handle_api_build_status'),
+        (re.compile(r'^/api/mirror/status$'), 'handle_api_mirror_status'),
 
         (re.compile(r'^/api/queue$'), 'handle_api_queue'),
         (re.compile(r'^/api/notifications$'),
@@ -328,6 +329,13 @@ class BaseHandler:
         (re.compile(
             r'^/api/fire/(?P<fire_numbe>[^/]+)/build_products$'),
          'handle_api_build_products'),
+        (re.compile(
+            r'^/api/fire/(?P<fire_numbe>[^/]+)/auto_refresh_l2$'),
+         'handle_api_auto_refresh_l2'),
+        (re.compile(r'^/api/mirror/metadata_query$'),
+         'handle_api_mirror_metadata_query'),
+        (re.compile(r'^/api/mirror/auto_update$'),
+         'handle_api_mirror_auto_update'),
         (re.compile(r'^/api/client/info$'), 'handle_api_client_info'),
         (re.compile(
             r'^/api/fire/(?P<fire_numbe>[^/]+)/unhide$'),
@@ -982,7 +990,8 @@ class BaseHandler:
     # non-200 responses are still logged, since a failing poll IS worth
     # seeing.
     _QUIET_POLL_PATHS = ('/api/fires', '/api/notifications',
-                         '/api/queue', '/api/batch/status')
+                         '/api/queue', '/api/batch/status',
+                         '/api/mirror/status')
 
     def log_message(self, format, *args):
         # Print only non-static requests to keep terminal clean

@@ -691,6 +691,7 @@ class FireRoutes:
                         pass
 
                 note_product_state(fire_numbe, key, 'building', '')
+                from ..prepare import l2_mirror_allowed
                 info = ensure_aoi_stack(
                     fire_numbe, fire.bbox_native,
                     progress_cb=_stage_cb,
@@ -699,7 +700,9 @@ class FireRoutes:
                     ref_raster=(state.rasters_by_year.get(fire.fire_year)
                                 or state.raster_path),
                     l2_start_date=(start if src == 'l2' else ''),
-                    mrap_date=(post if src == 'mrap' else ''))
+                    mrap_date=(post if src == 'mrap' else ''),
+                    l2_allow_mirror=(src == 'l2' and l2_mirror_allowed(
+                        fire, start)))
                 path = (info or {}).get('path', '')
 
                 # Did we build the product that was ASKED for?
@@ -1583,6 +1586,15 @@ class FireRoutes:
                     for k, pth in _l2_paths.items()}
             _acq_tiles = {k: self._l2_acquisition_tiles(fire, pth)
                           for k, pth in _l2_paths.items()}
+            # The product's own figure, stored by its build: the
+            # pixel-weighted mean of the cloud cover of the scenes it is
+            # made of. Products built before that was recorded have
+            # none and fall back to the per-day figures below.
+            _stored_cloud = {}
+            for k, pth in _l2_paths.items():
+                _v = self._l2_stored_cloud(fire, pth)
+                if _v is not None:
+                    _stored_cloud[k] = _v
             # An L2 source's cloud cover is that of the acquisitions it is
             # made of: every date with its pixel count (its _dates.json)
             # and, for sources built from now on, the exact tiles each date
@@ -1621,7 +1633,8 @@ class FireRoutes:
                     root = os.path.join(state.output_root, '.cloud_cover')
                     groups = {}
                     for e in out:
-                        if e['source'] != 'l2':
+                        if (e['source'] != 'l2'
+                                or e['key'] in _stored_cloud):
                             continue
                         acqs = _acq.get(e['key']) or []
                         tby = _acq_tiles.get(e['key']) or {}
@@ -1652,7 +1665,9 @@ class FireRoutes:
                         f'[sources] cloud cover unavailable: {exc}\n')
             for e in out:
                 val, basis = None, ''
-                if e['source'] == 'l2':
+                if e['source'] == 'l2' and e['key'] in _stored_cloud:
+                    val, basis = _stored_cloud[e['key']], 'scenes'
+                elif e['source'] == 'l2':
                     acqs = _acq.get(e['key']) or []
                     tby = _acq_tiles.get(e['key']) or {}
                     if acqs:
@@ -1711,10 +1726,10 @@ class FireRoutes:
         if not days:
             self._send_json({'cover': {}, 'pending': False})
             return
-        # Cap the request. The menu shows a bounded list, and an
-        # unbounded one would turn a dialog open into hundreds of
-        # mirror listings.
-        days = sorted(set(days), reverse=True)[:400]
+        # Cap the request. The menu lists every date back to the mirror
+        # floor (2023-01-01), about 365 a year; the cap only guards
+        # against a malformed request.
+        days = sorted(set(days), reverse=True)[:4000]
         try:
             from .. import cloud_cover as _cc
             from ..l2_recent import tiles_intersecting_bbox
@@ -2001,12 +2016,14 @@ class FireRoutes:
         def _work():
             try:
                 from ..aoi_stack import ensure_aoi_stack
+                from ..prepare import l2_mirror_allowed
                 fire.console_log.append(
                     '  Rebuilding L2 buffer to generate per-acquisition '
                     'coverage (this re-reads the source zips) ...')
                 ensure_aoi_stack(
                     fire.fire_numbe, fire.bbox_native, force=True,
                     l2_start_date=_chosen_date,
+                    l2_allow_mirror=l2_mirror_allowed(fire, _chosen_date),
                     instance_key=getattr(state, 'shared_root', '') or '',
                     post_source='l2',
                     ref_raster=(state.rasters_by_year.get(fire.fire_year)
@@ -3946,17 +3963,21 @@ class FireRoutes:
 
         try:
             from ..aoi_stack import ensure_aoi_stack
+            from ..prepare import l2_mirror_allowed
             from osgeo import gdal
             import numpy as np
 
             # Stacks are per-source; ask for the one the caller wants
             # rather than assuming the fire's current selection, which
             # is what the right-hand pane may be overriding.
+            _exp_date = (getattr(fire, 'l2_start_date', '')
+                         if want_src == 'l2' else '')
             info = ensure_aoi_stack(
                 fire.fire_numbe, fire.bbox_native,
                 post_source=want_src,
-                l2_start_date=(getattr(fire, 'l2_start_date', '')
-                               if want_src == 'l2' else ''),
+                l2_start_date=_exp_date,
+                l2_allow_mirror=(want_src == 'l2' and l2_mirror_allowed(
+                    fire, _exp_date)),
                 # Without this the stack lands under a second identity
                 # hash and is orphaned from the fire -- see kgc.py.
                 instance_key=(getattr(state, 'shared_root', '') or ''))
@@ -4453,6 +4474,30 @@ class FireRoutes:
             except (OSError, ValueError, TypeError, AttributeError):
                 return {}
         return {}
+
+    def _l2_stored_cloud(self, fire, stack_path):
+        """The cloud percentage an L2 composite's build stored in its
+        _dates.json ('cloud': pixel-weighted over its scenes), or None."""
+        name = os.path.basename(os.path.splitext(stack_path)[0]) + '_dates.json'
+        dirs = [os.path.dirname(stack_path),
+                os.path.dirname(getattr(fire, 'crop_bin', '') or '')]
+        try:
+            from ..durable import store_dir
+            dirs.append(store_dir() or '')
+        except Exception:
+            pass
+        for d in dirs:
+            p = os.path.join(d, name) if d else ''
+            if not p or not os.path.isfile(p):
+                continue
+            try:
+                with open(p, encoding='utf-8') as fh:
+                    c = (json.load(fh) or {}).get('cloud') or {}
+                v = c.get('pct') if isinstance(c, dict) else None
+                return float(v) if isinstance(v, (int, float)) else None
+            except (OSError, ValueError, TypeError, AttributeError):
+                return None
+        return None
 
     def _l2_acquisitions(self, fire, stack_path):
         """[(day, pixels)] an L2 composite is made of, from its _dates.json.
@@ -5619,86 +5664,155 @@ class FireRoutes:
             return
 
         cur = getattr(fire, 'l2_start_date', '') or ''
+
+        # Scenes on the AWS mirror for the same tiles, merged in. Days
+        # not listed yet are queued for listing (and their scenes' cloud
+        # cover for reading) at interactive priority; the client polls
+        # while that runs.
+        mirror_info = {'pending_days': 0, 'total_days': 0,
+                       'failed_days': 0, 'busy': False}
+        _mi_dates = {}
+        try:
+            from .. import s2_mirror
+            from ..l2_recent import (tiles_intersecting_bbox,
+                                     normalize_tile_id)
+            if s2_mirror.index_root():
+                _proj = ''
+                _ds = gdal.Open(ref, gdal.GA_ReadOnly) if ref else None
+                if _ds is not None:
+                    _proj = _ds.GetProjection()
+                    _ds = None
+                _aoi_t = (tiles_intersecting_bbox(fire.bbox_native, _proj)
+                          if _proj else [])
+                if _aoi_t:
+                    _mi = s2_mirror.dates_for_tiles(
+                        _aoi_t, request_cls=s2_mirror.CLS_INTERACTIVE)
+                    _mi_dates = _mi['dates']
+                    mirror_info = {'pending_days': _mi['unlisted'],
+                                   'total_days': _mi['total'],
+                                   'failed_days': _mi['failed'],
+                                   'busy': bool(_mi['busy'])}
+            by_day = {d['date']: d for d in dates}
+            for day in _mi_dates:
+                if day not in by_day:
+                    by_day[day] = {'date': day, 'tiles': [], 'zips': 0}
+            dates = sorted(by_day.values(), key=lambda e: e['date'],
+                           reverse=True)
+            for d in dates:
+                local_t = set(d.get('tiles') or [])
+                scenes = _mi_dates.get(d['date']) or []
+                mirror_t = {normalize_tile_id(s['tile']) for s in scenes}
+                only = mirror_t - local_t
+                remote = [s for s in scenes
+                          if normalize_tile_id(s['tile']) in only]
+                d['local_tiles'] = sorted(local_t)
+                d['mirror_tiles'] = sorted(mirror_t)
+                d['mirror_only_tiles'] = sorted(only)
+                d['origin'] = ('local' if not only
+                               else ('mirror' if not local_t
+                                     else 'partial'))
+                # What building from this date would download for the
+                # date itself (older backfill scenes not counted).
+                d['download_mb'] = int(round(
+                    sum(int(s.get('size') or 0) for s in remote)
+                    * s2_mirror.BAND_FRACTION_EST / 1048576.0))
+                d['tiles'] = sorted(local_t | mirror_t)
+                d['zips'] = int(d.get('zips') or 0) + len(remote)
+        except Exception as exc:
+            sys.stderr.write(f'[l2_dates] {fire_numbe}: mirror dates '
+                             f'not merged: {exc}\n')
+
         newest = dates[0]['date'] if dates else ''
         # An empty selection means "most recent", which IS the newest
         # date -- show it ticked rather than leaving the list blank.
         effective = cur or newest
         inst = getattr(state, 'shared_root', '') or ''
-        for d in dates:
-            try:
-                # The default product carries no date suffix, so the
-                # newest date must be probed under both names.
-                cands = [aoi_stack_path(fire_numbe, '*', ram_dir=RAM_DIR,
-                                        instance_key=inst,
-                                        post_source='l2',
-                                        l2_date=d['date'])]
-                if d['date'] == newest:
-                    cands.append(
-                        aoi_stack_path(fire_numbe, '*', ram_dir=RAM_DIR,
-                                       instance_key=inst,
-                                       post_source='l2'))
-                import glob as _g
-                hits = []
-                for c in cands:
-                    hits.extend(_g.glob(c))
-                # "ready" must describe the product APPLY WOULD REUSE.
-                #
-                # Apply sets l2_start_date and switches, and that path
-                # targets the DATED stack, _l2_d<date>.bin. The default
-                # _l2.bin holds the newest acquisition too, so counting
-                # it here marked the newest date ready when only the
-                # default existed -- and kept saying "ready" after the
-                # operator deleted that date's product from Sources,
-                # while Apply would in fact rebuild it. Judge the dated
-                # file and nothing else; this also drops the default
-                # that the newest date's wider glob picks up.
-                if d['date'] == newest:
-                    hits = [h for h in hits
-                            if h.endswith(f"_l2_d{d['date']}.bin")]
-                # "ready" must mean COMPLETE, not merely present.
-                #
-                # A .bin left behind by an interrupted or superseded
-                # build has no header and no date sidecar, and marking
-                # it ready claims a product the user never asked for and
-                # cannot actually use. Require all three parts.
-                def _complete(path):
-                    # Test the path handed in, not a name from some
-                    # other scope.
-                    #
-                    # The header check here named a loop variable
-                    # from another method, one that does not exist in
-                    # this scope at all -- so
-                    # every candidate raised NameError, no L2 date
-                    # could ever be complete, and the dialog told the
-                    # operator that dates already on disk would "build
-                    # on apply". A slip introduced when the header
-                    # check was generalised to both ENVI conventions.
-                    from ..l2_recent import date_polygons_path
-                    return (os.path.isfile(path)
-                            and os.path.getsize(path) > 0
-                            and self._hdr_exists(path)
-                            and os.path.isfile(date_polygons_path(path)))
 
-                hits = [h for h in hits if _complete(h)]
-                d['built'] = bool(hits)
-                d['sources'] = []
-                if hits:
-                    # Which zips went into THIS product, recorded when
-                    # it was built. Read from the sidecar beside the
-                    # stack, so listing costs no zip access at all.
+        # "ready" must mean COMPLETE, not merely present.
+        #
+        # A .bin left behind by an interrupted or superseded build has no
+        # header and no date sidecar, and marking it ready claims a
+        # product the user never asked for and cannot actually use.
+        # Require all three parts.
+        def _complete(path):
+            from ..l2_recent import date_polygons_path
+            return (os.path.isfile(path)
+                    and os.path.getsize(path) > 0
+                    and self._hdr_exists(path)
+                    and os.path.isfile(date_polygons_path(path)))
+
+        # "ready" describes the product APPLY WOULD REUSE: the DATED
+        # stack, _l2_d<date>.bin, never the undated default _l2.bin.
+        # One glob for every date (the list can run to a thousand
+        # dates), matched back to its date by name.
+        built_by_date = {}
+        try:
+            import glob as _g
+            pat = aoi_stack_path(fire_numbe, '*', ram_dir=RAM_DIR,
+                                 instance_key=inst, post_source='l2',
+                                 l2_date='*')
+            for h in _g.glob(pat):
+                m = re.search(r'_l2_d(\d{8})\.bin$', h)
+                if m and _complete(h):
+                    built_by_date.setdefault(m.group(1), []).append(h)
+        except Exception as exc:
+            sys.stderr.write(f'[l2_dates] {fire_numbe}: built-product '
+                             f'scan failed: {exc}\n')
+        for d in dates:
+            hits = built_by_date.get(d['date']) or []
+            d['built'] = bool(hits)
+            d['sources'] = []
+            if hits:
+                # Which zips went into THIS product, recorded when it
+                # was built. Read from the sidecar beside the stack, so
+                # listing costs no zip access at all.
+                try:
                     from ..l2_recent import date_polygons_path
-                    try:
-                        side = date_polygons_path(sorted(hits)[0])
-                        with open(side, encoding='utf-8') as fh:
-                            d['sources'] = (json.load(fh).get('sources')
-                                            or [])
-                    except Exception:
-                        d['sources'] = []
-            except Exception:
-                d['built'] = False
-                d['sources'] = []
+                    side = date_polygons_path(sorted(hits)[0])
+                    with open(side, encoding='utf-8') as fh:
+                        d['sources'] = (json.load(fh).get('sources')
+                                        or [])
+                except Exception:
+                    d['sources'] = []
         self._send_json({'dates': dates, 'selected': effective,
-                         'newest': newest})
+                         'newest': newest, 'mirror': mirror_info})
+
+    def handle_api_auto_refresh_l2(self, fire_numbe):
+        """Turn this fire's "auto-refresh L2" on or off (persistent).
+
+        On: the fire's newest L2 product is kept current from local zips
+        AND the AWS mirror, now and on the periodic refresh. Off: the
+        local-only behaviour that predates the setting.
+        """
+        fire_numbe = unquote(fire_numbe)
+        if fire_numbe not in state.fires:
+            self._send_json({'error': 'Fire not found'}, 404)
+            return
+        fire = state.fires[fire_numbe]
+        body = self._read_body()
+        if body is None:
+            return
+        on = body.get('on') if isinstance(body, dict) else None
+        if not isinstance(on, bool):
+            self._send_json({'error': '"on" must be true or false'}, 400)
+            return
+        fire.auto_refresh_l2 = on
+        try:
+            _save_fire_state()
+        except Exception as exc:
+            sys.stderr.write(f'[auto-refresh] {fire_numbe}: state not '
+                             f'saved: {exc}\n')
+        if on:
+            def _kick():
+                try:
+                    from ..prepare import refresh_auto_l2_fires
+                    refresh_auto_l2_fires([fire_numbe])
+                except Exception as exc:
+                    sys.stderr.write(f'[auto-refresh] {fire_numbe}: '
+                                     f'{type(exc).__name__}: {exc}\n')
+            threading.Thread(target=_kick, daemon=True,
+                             name=f'auto-l2-{fire_numbe[:24]}').start()
+        self._send_json({'ok': True, 'auto_refresh_l2': on})
 
     def handle_api_l2_date_apply(self, fire_numbe):
         """Rebuild (or reuse) the L2 composite for a chosen start date."""
