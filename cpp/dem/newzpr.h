@@ -61,6 +61,12 @@ extern void zprPickFunc(void (*f)(GLint name)); /* Pick event handling function 
 
 extern void (*pick)(GLint name);//= NULL;
 
+/* Side-by-side stereo support (see sbs.h). When zprStereo is 0 (default) the
+   module behaves exactly as before. When 1, the window holds two eye views
+   side by side: projection and mouse handling use one eye's (half) width. */
+extern int zprStereo;
+void zprApplyReshape(); /* re-run the reshape logic for the current window size */
+
 #endif
 
 /*

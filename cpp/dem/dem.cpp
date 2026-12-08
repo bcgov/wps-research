@@ -9,6 +9,11 @@
  *
  * COMPILE WITH: g++ -std=c++11 -O3 -o dem dem_optimized.cpp -lGLEW -lGL -lGLU -lglut -lpthread
  * INSTALL GLEW: sudo apt-get install libglew-dev
+ * (or just type: make   -- on Linux or macOS. macOS needs no GLEW: VBO functions are in its OpenGL)
+ *
+ * Side-by-side (SBS) stereo for XR glasses (e.g. VITURE Luma Pro) on macOS: when the glasses
+ * are switched to 3D mode the window moves onto them, goes full-screen and draws one view per eye.
+ * Console: type "stereo" + Enter to toggle (or F3); "stereo help" for more. See sbs.h.
  */
 
 #define Z_SCALE 0.25
@@ -17,13 +22,16 @@ long int ri, gi, bi, zi;
 #define STR_MAX 1000
 
 // GLEW must be included BEFORE any GL headers
+#ifndef __APPLE__
 #include <GL/glew.h>
+#endif // macOS: no GLEW needed, the system OpenGL framework provides the VBO functions
 
 #include "newzpr.h"
 #include "pthread.h"
 #include "time.h"
 #include "vec3d.h"
 #include "misc.h"
+#include "sbs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <cfloat>
@@ -62,6 +70,11 @@ bool colors_dirty = true;
 bool use_vbos = false;
 
 void initVBOs() {
+#ifdef __APPLE__
+    // macOS: VBOs are core in the system OpenGL (1.5+); no GLEW to initialize
+    printf("OpenGL version: %s\n", glGetString(GL_VERSION));
+    printf("OpenGL renderer: %s\n", glGetString(GL_RENDERER));
+#else
     // Initialize GLEW (must be done after OpenGL context creation)
     glewExperimental = GL_TRUE;  // Needed for core profile
     GLenum err = glewInit();
@@ -85,6 +98,7 @@ void initVBOs() {
         use_vbos = false;
         return;
     }
+#endif
     
     use_vbos = true;
     printf("VBO support confirmed\n");
@@ -325,8 +339,22 @@ void display_immediate_mode() {
 // ============================================================================
 // OPTIMIZED DISPLAY FUNCTION
 // ============================================================================
+void draw_scene(void);
+
 void display(void) {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    GLint render_mode = GL_RENDER;
+    glGetIntegerv(GL_RENDER_MODE, &render_mode);
+    if (sbsEnabled && render_mode == GL_RENDER) {
+        sbsDisplay(draw_scene, NULL); // side-by-side stereo, one view per eye (sbs.h)
+    } else {
+        draw_scene(); // normal (mono) view, and picking in either mode
+    }
+    glutSwapBuffers();
+    renderflag = false;
+}
+
+void draw_scene(void) {
     glPushMatrix();
     glTranslatef(-rX.x, -rX.y, -rX.z);
 
@@ -376,8 +404,6 @@ void display(void) {
     }
     
     glPopMatrix();
-    glutSwapBuffers();
-    renderflag = false;
 }
 
 void quitme() {
@@ -388,6 +414,8 @@ void quitme() {
 void special(int key, int x, int y) {
     printf("special %d\n", key);
     special_key = key;
+
+    if (key == GLUT_KEY_F3) sbsToggle(); // side-by-side stereo on/off (sbs.h)
 
     if (key == GLUT_KEY_LEFT || key == GLUT_KEY_RIGHT) {
         if (key == GLUT_KEY_LEFT) {
@@ -469,6 +497,7 @@ void keyboard(unsigned char key, int x, int y) {
             if (true) {
                 str S(console_string);
                 cout << "[" << S << "]" << endl;
+                sbsCommand(console_string); // stereo commands, e.g. "stereo" (sbs.h)
 
                 long int x;
 
@@ -640,6 +669,10 @@ int main(int argc, char **argv) {
     glutSpecialFunc(special);
     glutIdleFunc(idle);
     glScalef(0.25, 0.25, 0.25);
+
+    // Side-by-side stereo for XR glasses: automatic if glasses in 3D mode are
+    // connected (macOS); otherwise everything runs exactly as before.
+    sbsInit(argc, argv);
 
     zprSelectionFunc(display);
     zprPickFunc(pick);

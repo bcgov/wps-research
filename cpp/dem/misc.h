@@ -7,7 +7,6 @@
 
 /* shorthand for for loops from 0 to N */
 #define for0(i,n) for(i = 0; i < n; i++)
-#define str string
 
 #define STR_MAX 16384
 
@@ -26,6 +25,10 @@
 #include<algorithm>
 #include<cctype>
 #include<locale>
+
+/* defined AFTER the standard headers: before them, it renamed libc++'s
+   std::basic_stringbuf::str() to string(), so macOS failed to link */
+#define str string
 
 using namespace std;
 
