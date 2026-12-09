@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""envi_to_zarr_claude_v4.py: lossless ENVI <-> Zarr conversion, keeping all metadata.
+"""envi2zarr.py: lossless ENVI <-> Zarr conversion, keeping all metadata.
 
 Usage:
-    ENVI -> Zarr   envi_to_zarr_claude_v4.py input.bin [output.zarr] [options]
-    Zarr -> ENVI   envi_to_zarr_claude_v4.py input.zarr [output.bin] [options]
+    ENVI -> Zarr   envi2zarr.py input.bin [output.zarr] [options]
+    Zarr -> ENVI   envi2zarr.py input.zarr [output.bin] [options]
                    (direction is chosen automatically: a folder input is Zarr;
                     --to-envi forces Zarr -> ENVI)
-    Round trip     envi_to_zarr_claude_v4.py input.bin  --test
-                   envi_to_zarr_claude_v4.py input.zarr --test
+    Round trip     envi2zarr.py input.bin  --test
+                   envi2zarr.py input.zarr --test
 
 Options:
     --workers N          parallel workers (default: all hardware threads available)
@@ -18,7 +18,40 @@ Options:
     --verify             check every pixel after a conversion (default: 32 samples)
     --test-dir DIR       where --test puts its intermediate files
                          (default: a new folder next to the input)
-    --keep-test-files    don't delete the --test intermediate files
+    --keep-test-files    keep all --test files (by default the intermediate is
+                         deleted as soon as the end product exists, and
+                         everything is deleted once the test has finished)
+
+Examples (the four main cases):
+
+  1. ENVI -> Zarr
+       python3 envi2zarr.py 20261011_mrap.bin 20261011_mrap.zarr
+
+  2. Zarr -> ENVI  (writes 20261011_mrap_from_zarr.bin + .hdr)
+       python3 envi2zarr.py 20261011_mrap.zarr 20261011_mrap_from_zarr.bin
+
+  3. ENVI round-trip test
+       python3 envi2zarr.py 20261011_mrap.bin --test
+     In a new test folder next to the input: ENVI -> roundtrip.zarr ->
+     roundtrip.bin; roundtrip.zarr is then deleted; then every pixel of
+     roundtrip.bin is compared with the original .bin (bit-for-bit for every
+     non-NaN value, NaN in the same pixels), and the two .hdr files must be
+     functionally identical (same fields, same values; order and whitespace
+     ignored). The test folder is deleted afterwards.
+     Peak extra space: the Zarr (~40% of the .bin for 20261011_mrap) plus a
+     full-size copy of the .bin.
+
+  4. Zarr round-trip test
+       python3 envi2zarr.py 20261011_mrap.zarr --test
+     In a new test folder next to the input: Zarr -> roundtrip.bin ->
+     roundtrip.zarr; roundtrip.bin (+ .hdr) is then deleted; then the original
+     and final Zarr are compared: every pixel, the coordinate arrays, every
+     attribute, and the stored ENVI header (functionally). For a Zarr not made by
+     this script, every original pixel must be present, identical, at its location
+     in the final Zarr, and all original metadata must be preserved. The test
+     folder is deleted afterwards.
+
+  Add --keep-test-files to 3 or 4 to keep the test folder and everything in it.
 
 ENVI -> Zarr output layout (xarray / rioxarray / GDAL friendly):
     data (band, y, x)   x, y (pixel centres, metres)   band (1..n)
@@ -838,6 +871,24 @@ def resample_tile(G, r, idx, r0, r1, c0, c1, odt, fill):
     return out
 
 
+def stack_type_fill(rasters):
+    """Common ENVI data type for all bands, and the nodata used outside an array."""
+    odt = np.result_type(*[r["arr"].dtype for r in rasters])
+    if odt == np.bool_:
+        odt = np.dtype("u1")
+    elif odt == np.int8:
+        odt = np.dtype("i2")
+    elif odt == np.float16:
+        odt = np.dtype("f4")
+    odt = odt.newbyteorder("<")
+    fills = {jsonable(r["fill"]) for r in rasters}
+    if odt.kind in "fc":
+        fill = np.nan
+    else:
+        fill = rasters[0]["fill"] if len(fills) == 1 and rasters[0]["fill"] is not None else 0
+    return odt, fill
+
+
 def crs_for_envi(wkt):
     """ESRI WKT1 for the 'coordinate system string' if pyproj can make it."""
     if not wkt:
@@ -855,23 +906,11 @@ def generic_zarr_to_envi(inp, out_bin, a, check):
     if not rasters:
         sys.exit(f"{inp}: no raster arrays (2-D or more) found")
     G = plan_grid(rasters)
-    dts = [r["arr"].dtype for r in rasters]
-    odt = np.result_type(*dts)
-    if odt == np.bool_:
-        odt = np.dtype("u1")
-    elif odt == np.int8:
-        odt = np.dtype("i2")
-    elif odt == np.float16:
-        odt = np.dtype("f4")
-    odt = odt.newbyteorder("<")
+    odt, fill = stack_type_fill(rasters)
     covers = all(abs(r["geo"][0] - G["X0"]) < 1e-9 * max(1, abs(G["X0"])) and
                  r["w"] * abs(r["geo"][1]) >= G["W"] * G["DX"] - 1e-6 and
                  r["h"] * abs(r["geo"][3]) >= G["H"] * abs(G["DY"]) - 1e-6 for r in rasters)
     fills = {jsonable(r["fill"]) for r in rasters}
-    if odt.kind in "fc":
-        fill = np.nan
-    else:
-        fill = rasters[0]["fill"] if len(fills) == 1 and rasters[0]["fill"] is not None else 0
     bands = [(r, idx, nm) for r in rasters for idx, nm in r["bands"]]
     nb, ny, nx = len(bands), G["H"], G["W"]
     pairs = [["description", "{Converted from Zarr " + os.path.abspath(inp)
@@ -925,18 +964,60 @@ def generic_zarr_to_envi(inp, out_bin, a, check):
     return out_bin
 
 
-def check_generic(zarr_path, envi_path, a, full=True):
+def open_stack(path):
+    """(read(b, r0, r1, c0, c1), dtype, ny, nx, (X0, Y0) or None) for the band
+    stack in an ENVI file or in a Zarr made by this script."""
+    if os.path.isdir(path):
+        g = open_zarr_read(path)
+        d = g["data"]
+        gt = g["spatial_ref"].attrs.get("GeoTransform") \
+            if "spatial_ref" in [n for n, _ in g.arrays()] else None
+        org = None
+        if gt:
+            v = [float(x) for x in str(gt).split()]
+            org = (v[0], v[3])
+        return (lambda b, r0, r1, c0, c1: np.asarray(d[b, r0:r1, c0:c1])), \
+            d.dtype, d.shape[1], d.shape[2], org
+    E = Envi(path)
+    gx = geotransform(E.f)
+    return (lambda b, r0, r1, c0, c1: E.v[b, r0:r1, c0:c1]), E.dtype, E.ny, E.nx, \
+        ((gx[0][0], gx[0][3]) if gx else None)
+
+
+def check_generic(zarr_path, target_path, a, full=True):
     """Every source pixel of every source array must appear, bit-identical, at its
-    location in the ENVI stack (independent of the resampling code: maps each
-    source pixel centre forward into the target grid)."""
+    location in the target stack (an ENVI file, or a Zarr made from it). This is
+    independent of the resampling code: it maps each source pixel centre forward
+    into the target grid."""
     g = open_zarr_read(zarr_path)
     rasters = scan_rasters(g)
     G = plan_grid(rasters)
-    E = Envi(envi_path)
-    odt = E.dtype
-    gx = geotransform(E.f)
-    if G["georef"] and gx:   # use the grid actually written in the ENVI header
-        G.update(X0=gx[0][0], Y0=gx[0][3])
+    read, odt, tny, tnx, org = open_stack(target_path)
+    odt = np.dtype(odt)
+    if G["georef"] and org:   # use the grid actually written in the target
+        G.update(X0=org[0], Y0=org[1])
+    bands = [(r, idx) for r in rasters for idx, _ in r["bands"]]
+    _, fill = stack_type_fill(rasters)
+    ok1, nd1 = True, 0
+    if (tny, tnx) != (G["H"], G["W"]):
+        say(f"  VERIFY FAILED: target grid {tny} x {tnx}, expected {G['H']} x {G['W']}")
+        return False, 0
+    # pass 1: EVERY target pixel equals its nearest original pixel (nodata outside)
+    tl = tiles(len(bands), tny, tnx, 1024, 1024)
+    ck1 = tl if full else sample_tiles(tl)
+
+    def chk1(t):
+        b, r0, r1, c0, c1 = t
+        r, idx = bands[b]
+        exp = resample_tile(G, r, idx, r0, r1, c0, c1, odt.newbyteorder("="), fill)
+        return compare(exp, read(b, r0, r1, c0, c1), odt)
+
+    res1 = run_tasks(chk1, ck1, a.workers,
+                     f"verify every output pixel ({'all' if full else len(ck1)} tiles)")
+    ok1 = all(o for o, _ in res1)
+    nd1 = sum(n for _, n in res1)
+    # pass 2 (independent of the resampling code): every original pixel, mapped
+    # forward from its centre, appears identical in the target
     tasks, b = [], 0
     for r in rasters:
         for idx, _ in r["bands"]:
@@ -951,19 +1032,24 @@ def check_generic(zarr_path, envi_path, a, full=True):
         x0, dx, y0, dy = r["geo"]
         tx = np.floor((x0 + (np.arange(c0, c1) + 0.5) * dx - G["X0"]) / G["DX"]).astype(np.int64)
         ty = np.floor((y0 + (np.arange(r0, r1) + 0.5) * dy - G["Y0"]) / G["DY"]).astype(np.int64)
-        if tx.min() < 0 or ty.min() < 0 or tx.max() >= E.nx or ty.max() >= E.ny:
+        if tx.min() < 0 or ty.min() < 0 or tx.max() >= tnx or ty.max() >= tny:
             return False, 0
         src = np.asarray(r["arr"][idx + (slice(r0, r1), slice(c0, c1))])
-        tgt = E.v[b][np.ix_(ty, tx)]
+        y0_, x0_ = int(ty.min()), int(tx.min())
+        win = read(b, y0_, int(ty.max()) + 1, x0_, int(tx.max()) + 1)
+        tgt = win[np.ix_(ty - y0_, tx - x0_)]
         return compare(src.astype(odt.newbyteorder("=")), tgt, odt)
 
     res = run_tasks(chk, ck, a.workers,
                     f"verify every source pixel ({'all' if full else len(ck)} tiles)")
-    ok = all(o for o, _ in res)
-    say(("  verify OK: every source pixel value is present, identical, at its location"
-         if ok else "  VERIFY FAILED: some source pixels differ")
+    ok = ok1 and all(o for o, _ in res)
+    say(("  verify OK: every output pixel holds its original (nearest-neighbour) value "
+         "or nodata, and every original pixel is present, identical, at its location"
+         if ok else "  VERIFY FAILED: "
+         + ("some output pixels differ from their original values" if not ok1
+            else "some original pixels differ"))
         + ("" if full else " (sampled; --verify checks all)"))
-    return ok, sum(n for _, n in res)
+    return ok, nd1 + sum(n for _, n in res)
 
 
 def zarr_to_envi(inp, out_bin, a, check=None):
@@ -1010,6 +1096,23 @@ def compare_attrs(da, db, where):
     return out
 
 
+def du(path):
+    if os.path.isfile(path):
+        return os.path.getsize(path)
+    return sum(os.path.getsize(os.path.join(dp, fn)) for dp, _, fns in os.walk(path) for fn in fns)
+
+
+def drop_intermediate(paths, a, what):
+    """Delete the middle product of a round trip (unless --keep-test-files)."""
+    if a.keep_test_files:
+        return
+    paths = [p for p in paths if os.path.exists(p)]
+    sz = sum(du(p) for p in paths)
+    for p in paths:
+        shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
+    say(f"  deleted intermediate {what} ({sz / 1e9:.2f} GB freed) before comparing\n")
+
+
 def test_dir_for(inp, a):
     parent = a.test_dir or os.path.dirname(os.path.abspath(inp.rstrip("/")))
     os.makedirs(parent, exist_ok=True)
@@ -1039,6 +1142,7 @@ def test_envi(inp, a):
         say("")
         zarr_to_envi(z, e2, a, check="none")
         say("")
+        drop_intermediate([z], a, "Zarr")
         A = Envi(inp)
         B = Envi(e2)
         hd = compare_headers(A.pairs, B.pairs)
@@ -1071,6 +1175,8 @@ def test_zarr(inp, a):
         say("")
         envi_to_zarr(e, z2, a, zarr_format=fmt, check="none")
         say("")
+        eb = os.path.splitext(e)[0]
+        drop_intermediate([e, eb + ".hdr", eb + ".zarr_metadata.json"], a, "ENVI")
         g1, g2 = open_zarr_read(inp), open_zarr_read(z2)
         if own:
             d1, d2 = g1["data"], g2["data"]
@@ -1106,21 +1212,13 @@ def test_zarr(inp, a):
             title = ("every pixel value and every attribute (except conversion "
                      "time/paths) identical after Zarr -> ENVI -> Zarr")
         else:
-            say("  input Zarr was not made by this script: checking that every source "
-                "pixel survives (arrays at coarser resolution were upsampled, so the "
-                "array layout itself cannot be identical), and that all metadata does.")
-            ok, nd = check_generic(inp, e, a, full=True)
+            say("  input Zarr was not made by this script: checking that every original "
+                "pixel is present, identical, at its location in the final Zarr (arrays "
+                "at coarser resolution were upsampled, so the array layout itself cannot "
+                "be identical), and that all original metadata is preserved.")
+            ok, nd = check_generic(inp, z2, a, full=True)
             if not ok:
-                probs.append("some source pixels differ in the ENVI stack")
-            E = Envi(e)
-            d2 = g2["data"]
-            tl = tiles(E.nb, E.ny, E.nx, d2.chunks[1], d2.chunks[2])
-            res = run_tasks(lambda t: compare(E.v[t[0], t[1]:t[2], t[3]:t[4]],
-                                              d2[t[0], t[1]:t[2], t[3]:t[4]], E.dtype),
-                            tl, a.workers, "compare ENVI stack vs new Zarr")
-            if not all(o for o, _ in res):
-                probs.append("new Zarr pixels differ from the ENVI stack")
-            nd += sum(n for _, n in res)
+                probs.append("some original pixels differ in the final Zarr")
             m1 = zarr_metadata(inp)
             m2 = g2.attrs.get("zarr_source_metadata", {})
             if jsonable(m1["nodes"]) != jsonable(m2.get("nodes")):
